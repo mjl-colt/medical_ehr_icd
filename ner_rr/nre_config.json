@@ -1,0 +1,23 @@
+{
+  "enable_rr": true,
+  "rr_types": ["dis", "sym", "dru", "pro"],
+  "output_types": ["dis", "sym", "dru", "pro"],
+  "type_reference": {
+    "bod": "身体部位",
+    "dep": "科室",
+    "dis": "疾病",
+    "dru": "药物",
+    "equ": "医疗设备",
+    "ite": "检查检验项目",
+    "mic": "微生物",
+    "pro": "医疗程序/操作",
+    "sym": "症状体征"
+  },
+  "common_presets": {
+    "all_types": [],
+    "only_dis": ["dis"],
+    "dis_and_sym": ["dis", "sym"],
+    "dis_and_dru": ["dis", "dru"],
+    "main_clinical_types": ["dis", "sym", "dru", "pro", "ite"]
+  }
+}

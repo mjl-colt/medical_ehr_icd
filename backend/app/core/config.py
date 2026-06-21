@@ -1,0 +1,100 @@
+from __future__ import annotations
+
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    cors_origins: str = "http://localhost:5173,http://localhost:8080,http://127.0.0.1:8080"
+    database_url: str = "sqlite:///./icd.db"
+
+    # DeepSeek / OpenAI 兼容：与官方 SDK 一致，默认 DeepSeek
+    llm_base_url: str = "https://api.deepseek.com"
+    llm_api_key: str = ""
+    # 可选：与官方示例一致的环境变量名
+    deepseek_api_key: str = ""
+    llm_model: str = "deepseek-v4-pro"
+
+    # DeepSeek 思考链（与官方 extra_body + reasoning_effort 对齐；若接口报错会自动降级重试）
+    llm_deepseek_thinking: bool = True
+    llm_deepseek_reasoning_effort: str = "high"
+
+    # JSON 类步骤是否用 stream=True 聚合（仍为一次解析，减轻首字延迟）
+    llm_json_use_stream: bool = True
+
+    embedding_base_url: str = ""
+    embedding_api_key: str = ""
+    embedding_model: str = "text-embedding-3-small"
+
+    chroma_icd_dir: str = "./app/data/chroma_icd10"
+    # ICD-10 CSV；相对路径相对于 backend 目录。空则优先 app/data/icd10.csv，否则 icd10_sample.csv
+    icd_data_file: str = ""
+    # ICD 语义检索（FAISS + sentence-transformers）；默认关闭，避免无索引/torch 环境报错
+    icd_rag_enabled: bool = False
+    # GTE 系多语种嵌入（中文 ICD 友好）；可改为其它 HuggingFace 句向量模型
+    icd_rag_embed_model: str = "Alibaba-NLP/gte-multilingual-base"
+    icd_rag_top_k: int = 12
+    icd_rag_min_similarity: float = 0.30
+    icd_rag_merge_min_score: float = 0.12
+    icd_rag_max_weighted_queries: int = 22  # 最多参与向量检索的知识卡条数（每卡一条查询）
+    icd_rag_index_path: str = ""
+    icd_rag_meta_path: str = ""
+    icd_rag_device: str = ""
+    # 可选：Transformers 医学 NER（需 pip install torch transformers）
+    ner_use_hf: bool = False
+    ner_hf_model: str = "iioSnail/bert-base-chinese-medical-ner"
+    # 使用项目内 ner_rr（api_nre_dis_rr）做 NER + RR；为 false 时回退 LLM+规则 NER
+    ner_use_local_rr: bool = True
+    # 远程 ner_rr HTTP 服务；配置后优先 POST 到该地址，例如 http://114.213.214.250:8001/extract
+    ner_rr_api_url: str = ""
+    ner_rr_api_timeout_sec: float = 120.0
+
+    fast_mode: bool = False
+    use_mock_sse: bool = False
+
+    # Phase 4：EHR 边界、LLM 超时、SSE 保活、提示词版本（v1 基线 / v2 校准）
+    ehr_max_chars: int = 32000
+    llm_http_timeout_sec: float = 180.0
+    sse_ping_interval_sec: float = 15.0
+    llm_prompt_variant: str = "v1"
+
+    # --- 医学知识 RAG（PostgreSQL + pgvector + BGE-M3）；空 URL 则知识卡不走向量检索 ---
+    medical_kb_pg_url: str = "postgresql://postgres:123@127.0.0.1:5432/medical_rag"
+    medical_kb_top_k: int = 2
+    medical_kb_source: str = ""
+    medical_kb_disease_group: str = ""
+    medical_kb_vector_top_k: int = 8
+    medical_kb_bm25_top_k: int = 8
+    medical_kb_candidate_top_k: int = 12
+    medical_kb_rerank_enabled: bool = True
+    medical_kb_rerank_model_name: str = "D:/models/bge-reranker-v2-m3"
+    medical_kb_rerank_min_score: float = 0.0
+    medical_kb_rerank_batch_size: int = 12
+    medical_kb_rrf_k: int = 60
+    bge_m3_model_name: str = "D:/models/bge-m3"
+    bge_m3_use_fp16: bool = False
+    bge_m3_max_length: int = 512
+
+    @property
+    def llm_credential(self) -> str:
+        return (self.llm_api_key or self.deepseek_api_key).strip()
+
+    @property
+    def embedding_url_effective(self) -> str:
+        return self.embedding_base_url.strip() or self.llm_base_url.strip()
+
+    @property
+    def embedding_key_effective(self) -> str:
+        return self.embedding_api_key.strip() or self.llm_credential
+
+    @property
+    def llm_configured(self) -> bool:
+        return bool(self.llm_credential)
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
