@@ -34,6 +34,10 @@ frontend/dist/
 *.tmp
 *.temp
 
+# Claude Code local config
+.claude/
+CLAUDE.md
+
 # Editor and OS files
 .vscode/
 .idea/
