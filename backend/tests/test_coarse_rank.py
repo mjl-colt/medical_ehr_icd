@@ -40,43 +40,76 @@ class TestGroupCandidates:
     def test_skip_when_10_or_less(self):
         """候选数<=10时跳过粗排，返回None"""
         cands = make_candidates(10)
-        groups = group_candidates_for_coarse_rank(cands)
-        assert groups is None
+        result = group_candidates_for_coarse_rank(cands)
+        assert result is None
 
     def test_skip_when_5(self):
         """候选数=5时跳过粗排"""
         cands = make_candidates(5)
-        groups = group_candidates_for_coarse_rank(cands)
-        assert groups is None
+        result = group_candidates_for_coarse_rank(cands)
+        assert result is None
 
     def test_group_when_gt_10(self):
-        """候选数>10时进行分组"""
+        """候选数>10时进行分组，返回(groups, top_k)"""
         cands = make_candidates(15)
-        groups = group_candidates_for_coarse_rank(cands, group_size=6, top_k_per_group=4)
-        assert groups is not None
-        assert len(groups) >= 2  # 至少2组
+        result = group_candidates_for_coarse_rank(cands)
+        assert result is not None
+        groups, top_k = result
+        assert len(groups) >= 2
+        assert top_k >= 3  # 每组至少取3条
 
-    def test_group_product_ge_10(self):
-        """组数*top_k >= 10"""
-        for count in [11, 15, 20, 30]:
+    def test_group_product_controlled(self):
+        """组数*top_k ≈ 10条左右（8-15之间）"""
+        for count in [12, 15, 20, 25, 30, 40, 50]:
             cands = make_candidates(count)
-            groups = group_candidates_for_coarse_rank(cands, group_size=6, top_k_per_group=4)
-            if groups is None:
+            result = group_candidates_for_coarse_rank(cands)
+            if result is None:
                 continue
-            product = len(groups) * 4  # top_k_per_group=4
-            assert product >= 10, f"count={count}时 product={product} < 10"
+            groups, top_k = result
+            product = len(groups) * top_k
+            assert 8 <= product <= 20, f"count={count}时 product={product}，应在8-20之间"
+
+    def test_top_k_at_least_3(self):
+        """每组至少取3条，防止高置信度编码被过滤"""
+        for count in [12, 20, 30, 50]:
+            cands = make_candidates(count)
+            result = group_candidates_for_coarse_rank(cands)
+            if result is None:
+                continue
+            groups, top_k = result
+            assert top_k >= 3, f"count={count}时 top_k={top_k} < 3"
+
+    def test_dynamic_groups_for_20(self):
+        """20条候选 → 2组，每组取5条 → 约10条"""
+        cands = make_candidates(20)
+        result = group_candidates_for_coarse_rank(cands)
+        assert result is not None
+        groups, top_k = result
+        assert len(groups) == 2, f"期望2组，实际{len(groups)}组"
+        assert top_k == 5, f"期望top_k=5，实际{top_k}"
+
+    def test_dynamic_groups_for_50(self):
+        """50条候选 → 5组，每组取3条 → 约15条"""
+        cands = make_candidates(50)
+        result = group_candidates_for_coarse_rank(cands)
+        assert result is not None
+        groups, top_k = result
+        assert len(groups) == 5, f"期望5组，实际{len(groups)}组"
+        assert top_k == 3, f"期望top_k=3，实际{top_k}"
 
     def test_all_candidates_in_groups(self):
         """所有候选都被分配到某个组"""
         cands = make_candidates(20)
-        groups = group_candidates_for_coarse_rank(cands, group_size=6, top_k_per_group=4)
+        result = group_candidates_for_coarse_rank(cands)
+        groups, _ = result
         total_in_groups = sum(len(g) for g in groups)
         assert total_in_groups == 20
 
     def test_no_duplicate_across_groups(self):
         """同一条候选不会出现在多个组"""
         cands = make_candidates(18)
-        groups = group_candidates_for_coarse_rank(cands, group_size=6, top_k_per_group=4)
+        result = group_candidates_for_coarse_rank(cands)
+        groups, _ = result
         all_codes = []
         for g in groups:
             for c in g:
@@ -184,27 +217,27 @@ class TestCoarseRankAsync:
         """候选少时跳过LLM"""
         cands = make_candidates(8)
         ehr = "测试病历"
-        result = await coarse_rank_batch(ehr, cands, top_k_per_group=4)
+        result = await coarse_rank_batch(ehr, cands)
         # 跳过LLM，直接返回原候选
         assert len(result) <= 8
 
     @pytest.mark.asyncio
     async def test_coarse_rank_with_mock_llm(self):
-        """Mock LLM测试多组并行粗排"""
+        """Mock LLM测试多组并行粗排（动态分组）"""
         cands = make_candidates(18)
         ehr = "患者确诊2型糖尿病，空腹血糖升高"
 
-        # Mock coarse_rank_group
-        async def mock_rank(ehr, group):
-            # 模拟LLM排序：反转组内顺序表示"重排"
+        async def mock_rank(ehr, group, **kw):
             ranked = list(reversed(group))
             for i, c in enumerate(ranked):
                 c["score"] = round(1.0 - i * 0.05, 4)
             return ranked
 
         with patch("app.services.pipeline_llm.coarse_rank_group", side_effect=mock_rank):
-            groups = group_candidates_for_coarse_rank(cands, group_size=6, top_k_per_group=4)
-            assert groups is not None
-            result = await coarse_rank_batch(ehr, cands, top_k_per_group=4)
-            assert len(result) >= 10
-            assert len(result) <= 18
+            g_result = group_candidates_for_coarse_rank(cands)
+            assert g_result is not None
+            groups, top_k = g_result
+            assert len(groups) >= 2
+            assert top_k >= 3
+            result = await coarse_rank_batch(ehr, cands)
+            assert 8 <= len(result) <= 18

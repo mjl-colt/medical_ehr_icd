@@ -159,23 +159,33 @@ def merge_icd_candidate_sources(
 def group_candidates_for_coarse_rank(
     candidates: List[Dict[str, Any]],
     *,
-    group_size: int = 6,
-    top_k_per_group: int = 4,
-) -> List[List[Dict[str, Any]]] | None:
-    """将候选随机分组，用于并行LLM粗排。
+    target_total: int = 10,
+    min_per_group: int = 3,
+    max_group_size: int = 10,
+) -> tuple[List[List[Dict[str, Any]]], int] | None:
+    """动态分组策略：候选随机分组，每组LLM排序后取top-K合并。
 
     Returns:
-        分组列表；若候选数 <= COARSE_RANK_THRESHOLD 则返回 None（跳过粗排）。
-        分组确保 组数 × top_k_per_group >= 10。
+        (groups, top_k_per_group) 或 None（跳过粗排）。
+        分组确保 组数 × top_k ≈ target_total，且 top_k >= min_per_group。
     """
-    if len(candidates) <= COARSE_RANK_THRESHOLD:
+    n = len(candidates)
+    if n <= COARSE_RANK_THRESHOLD:
         return None
 
-    # 确保 组数 * topK >= 10
-    min_groups = max(2, (COARSE_RANK_THRESHOLD + 1 + top_k_per_group - 1) // top_k_per_group)
-    per_group = max(3, min(group_size, (len(candidates) + min_groups - 1) // min_groups))
-    # 调整组数使每组大小尽量均匀
-    num_groups = max(min_groups, (len(candidates) + per_group - 1) // per_group)
+    # 动态确定组数：每组不超过 max_group_size
+    num_groups = max(2, (n + max_group_size - 1) // max_group_size)
+
+    # 动态确定每组取几条：目标总数 / 组数，不低于 min_per_group
+    top_k = max(min_per_group, target_total // num_groups)
+
+    # 校验：组数 * top_k 不能太少
+    if num_groups * top_k < COARSE_RANK_THRESHOLD // 2:
+        top_k = max(min_per_group, COARSE_RANK_THRESHOLD // num_groups)
+
+    # 均匀分配每组大小
+    group_size = (n + num_groups - 1) // num_groups
+
     if num_groups < 2:
         return None
 
@@ -184,20 +194,15 @@ def group_candidates_for_coarse_rank(
     random.shuffle(shuffled)
 
     groups: list[list[dict[str, Any]]] = []
-    for i in range(0, len(shuffled), per_group):
-        group = shuffled[i : i + per_group]
-        if len(group) >= 2:  # 组内至少2条才有排序意义
+    for i in range(0, len(shuffled), group_size):
+        group = shuffled[i : i + group_size]
+        if len(group) >= 2:
             groups.append(group)
 
     if len(groups) < 2:
         return None
 
-    # 验证 product 条件
-    actual_product = len(groups) * top_k_per_group
-    if actual_product < COARSE_RANK_THRESHOLD:
-        return None
-
-    return groups
+    return (groups, top_k)
 
 
 def validate_llm_rank_result(
@@ -355,13 +360,8 @@ async def retrieve_candidates(
         merged.sort(key=lambda x: -float(x.get("score", 0.0)))
         return merged[:cap]
 
-    top_k = int(getattr(s, "coarse_rank_top_k", 4))
     temp = float(getattr(s, "coarse_rank_llm_temperature", 0.15))
-    ranked = await _pll.coarse_rank_batch(
-        ehr, merged,
-        top_k_per_group=top_k,
-        temperature=temp,
-    )
+    ranked = await _pll.coarse_rank_batch(ehr, merged, temperature=temp)
     if not ranked:
         merged.sort(key=lambda x: -float(x.get("score", 0.0)))
         return merged[:cap]

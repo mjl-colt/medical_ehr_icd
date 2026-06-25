@@ -460,10 +460,13 @@ async def coarse_rank_batch(
     ehr_text: str,
     candidates: List[Dict[str, Any]],
     *,
-    top_k_per_group: int = 4,
     temperature: float = 0.15,
 ) -> List[Dict[str, Any]]:
-    """对多组候选并行进行LLM粗排，合并各组topK结果。"""
+    """动态分组 + 并行LLM粗排 + 合并各组topK结果。
+
+    候选数 ≤ COARSE_RANK_THRESHOLD 时跳过LLM粗排直接返回。
+    候选数 > 阈值时动态分组（组数×topK≈10），每组LLM并行排序。
+    """
     if not candidates:
         return []
 
@@ -474,18 +477,22 @@ async def coarse_rank_batch(
     from app.core.config import get_settings
 
     s = get_settings()
-    group_size = int(getattr(s, "coarse_rank_group_size", 6))
-    groups = group_candidates_for_coarse_rank(candidates, group_size=group_size, top_k_per_group=top_k_per_group)
+    max_group_size = int(getattr(s, "coarse_rank_group_size", 10))
+    result = group_candidates_for_coarse_rank(
+        candidates,
+        max_group_size=max_group_size,
+    )
 
-    if groups is None:
+    if result is None:
         # 候选数不足阈值，跳过粗排
         return candidates
+
+    groups, top_k_per_group = result
 
     async def _rank_one(ehr: str, group: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         try:
             return await coarse_rank_group(ehr, group, temperature=temperature)
         except Exception:
-            # 单组失败则返回原始topK
             return group[:top_k_per_group]
 
     tasks = [_rank_one(ehr_text, g) for g in groups]
