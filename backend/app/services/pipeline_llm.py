@@ -372,6 +372,131 @@ async def knowledge_cards_batch(ehr: str, entity_keys: list[str]) -> dict[str, s
     for k in missing:
         out[k] = await knowledge_card(ehr, k)
     return out
+
+
+# ===== 粗排：分组LLM排序 =====
+
+def _validate_coarse_items(
+    items_llm: Any,
+    candidates: List[Dict[str, Any]],
+    top_k: int,
+) -> List[Dict[str, Any]]:
+    """校验LLM粗排输出，过滤非法code，缺失时回退为原候选topK。
+
+    兼容 list 和 {"items": [...]} 两种格式。
+    """
+    if isinstance(items_llm, dict):
+        items_llm = items_llm.get("items") or items_llm.get("data") or []
+    if not isinstance(items_llm, list) or len(items_llm) == 0:
+        return candidates[:top_k]
+
+    valid_codes = {str(c.get("code", "")).strip() for c in candidates if c.get("code")}
+    if not valid_codes:
+        return candidates[:top_k]
+
+    code_map = {str(c.get("code", "")).strip(): c for c in candidates if c.get("code")}
+    seen: set[str] = set()
+    validated: list[dict[str, Any]] = []
+
+    for item in items_llm:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get("code", "")).strip()
+        if not code or code not in valid_codes or code in seen:
+            continue
+        seen.add(code)
+        ref = code_map[code]
+        try:
+            sc = float(item.get("score", 0.5))
+        except (TypeError, ValueError):
+            sc = 0.5
+        sc = max(0.0, min(1.0, sc))
+        validated.append({
+            "code": code,
+            "name": str(item.get("name") or ref.get("name") or code),
+            "score": sc,
+            "match_query": str(ref.get("match_query") or ref.get("entity") or ""),
+            "match_weight": float(ref.get("match_weight", 1.0)),
+            "match_reason": str(ref.get("match_reason") or ref.get("retrieval_source") or ""),
+        })
+
+    if not validated:
+        return candidates[:top_k]
+    return validated[:top_k]
+
+
+async def coarse_rank_group(
+    ehr_excerpt: str,
+    candidates: List[Dict[str, Any]],
+    *,
+    temperature: float = 0.15,
+) -> List[Dict[str, Any]]:
+    """对单组候选进行LLM排序，返回排序+校验后的结果。"""
+    if not candidates:
+        return []
+
+    prompt = prompts.COARSE_RANK_V1.format(
+        ehr_excerpt=ehr_excerpt[:3000],
+        candidates_json=json.dumps(candidates, ensure_ascii=False)[:8000],
+    )
+    messages = _with_system(prompt)
+    raw = await openai_client.chat_completion_text(
+        messages,
+        stream=get_settings().llm_json_use_stream,
+        temperature=temperature,
+    )
+    try:
+        data = jsonutil.parse_json_lenient(raw)
+    except (json.JSONDecodeError, ValueError):
+        try:
+            data = jsonutil.parse_json_block(raw)
+        except (json.JSONDecodeError, ValueError):
+            return candidates[:4]
+
+    return _validate_coarse_items(data, candidates, top_k=4)
+
+
+async def coarse_rank_batch(
+    ehr_text: str,
+    candidates: List[Dict[str, Any]],
+    *,
+    top_k_per_group: int = 4,
+    temperature: float = 0.15,
+) -> List[Dict[str, Any]]:
+    """对多组候选并行进行LLM粗排，合并各组topK结果。"""
+    if not candidates:
+        return []
+
+    from app.services.icd_retrieval import (
+        group_candidates_for_coarse_rank,
+        merge_group_results,
+    )
+    from app.core.config import get_settings
+
+    s = get_settings()
+    group_size = int(getattr(s, "coarse_rank_group_size", 6))
+    groups = group_candidates_for_coarse_rank(candidates, group_size=group_size, top_k_per_group=top_k_per_group)
+
+    if groups is None:
+        # 候选数不足阈值，跳过粗排
+        return candidates
+
+    async def _rank_one(ehr: str, group: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        try:
+            return await coarse_rank_group(ehr, group, temperature=temperature)
+        except Exception:
+            # 单组失败则返回原始topK
+            return group[:top_k_per_group]
+
+    tasks = [_rank_one(ehr_text, g) for g in groups]
+    all_results = await asyncio.gather(*tasks)
+
+    return merge_group_results(
+        list(all_results),
+        top_k_per_group=top_k_per_group,
+    )
+
+
 async def expert_rank(ehr: str, candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     if not candidates:
         return []
@@ -388,56 +513,85 @@ async def expert_rank(ehr: str, candidates: List[Dict[str, Any]]) -> List[Dict[s
     return _filter_rank_items([], candidates)
 
 
-async def clinician_rank(ehr: str, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    if not items:
+async def clinician_rank(ehr: str, candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """临床医生视角：独立评估候选编码（与expert并行，不依赖其输出）。"""
+    if not candidates:
         return []
     tpl = prompts.CLINICIAN_RANK_V2 if _use_prompt_v2() else prompts.CLINICIAN_RANK_V1
     prompt = tpl.format(
         ehr=ehr[:4000],
-        items_json=json.dumps(items, ensure_ascii=False)[:8000],
+        candidates_json=json.dumps(candidates, ensure_ascii=False)[:8000],
     )
     prompt = prompt + _rank_context_suffix()
     data = await llm_json_from_user_prompt(prompt)
     if isinstance(data, dict) and isinstance(data.get("items"), list):
         raw_items = [x for x in data["items"] if isinstance(x, dict)]
-        return _filter_rank_items(raw_items, items)
-    return _filter_rank_items([], items)
+        return _filter_rank_items(raw_items, candidates)
+    return _filter_rank_items([], candidates)
 
 
-async def outpatient_rank(ehr: str, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    if not items:
+async def outpatient_rank(ehr: str, candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """门诊医生视角：独立评估候选编码（与expert并行，不依赖其输出）。"""
+    if not candidates:
         return []
     tpl = prompts.OUTPATIENT_RANK_V2 if _use_prompt_v2() else prompts.OUTPATIENT_RANK_V1
     prompt = tpl.format(
         ehr=ehr[:4000],
-        items_json=json.dumps(items, ensure_ascii=False)[:8000],
+        candidates_json=json.dumps(candidates, ensure_ascii=False)[:8000],
     )
     prompt = prompt + _rank_context_suffix()
     data = await llm_json_from_user_prompt(prompt)
     if isinstance(data, dict) and isinstance(data.get("items"), list):
         raw_items = [x for x in data["items"] if isinstance(x, dict)]
-        return _filter_rank_items(raw_items, items)
-    return _filter_rank_items([], items)
+        return _filter_rank_items(raw_items, candidates)
+    return _filter_rank_items([], candidates)
 
 
-async def coordinator_codes(ehr: str, pool: List[Dict[str, Any]]) -> Dict[str, Any]:
-    if not pool:
+async def coordinator_codes(
+    ehr: str,
+    *,
+    expert_rank: List[Dict[str, Any]],
+    clinician_rank: List[Dict[str, Any]],
+    outpatient_rank: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """编码协调员：综合三个视角的排序结果，选定最终ICD编码。"""
+    # 合并三视角结果作为候选池
+    pool: dict[str, dict[str, Any]] = {}
+    for ranked_list in (expert_rank, clinician_rank, outpatient_rank):
+        for x in ranked_list:
+            code = str(x.get("code", "")).strip()
+            if not code:
+                continue
+            cur = pool.get(code)
+            cur_score = float(cur.get("score", -1.0)) if cur else -1.0
+            new_score = float(x.get("score", 0.0))
+            if cur is None or new_score > cur_score:
+                pool[code] = {**x}
+
+    pool_list = list(pool.values())
+    pool_list.sort(key=lambda x: -float(x.get("score", 0.0)))
+
+    if not pool_list:
         return {"codes": []}
+
     tpl = prompts.COORDINATOR_CODES_V2 if _use_prompt_v2() else prompts.COORDINATOR_CODES_V1
     prompt = tpl.format(
         ehr=ehr[:5000],
-        pool_json=json.dumps(pool, ensure_ascii=False)[:12000],
+        expert_json=json.dumps(expert_rank[:8], ensure_ascii=False)[:4000],
+        clinician_json=json.dumps(clinician_rank[:8], ensure_ascii=False)[:4000],
+        outpatient_json=json.dumps(outpatient_rank[:8], ensure_ascii=False)[:4000],
+        pool_json=json.dumps(pool_list[:16], ensure_ascii=False)[:8000],
     )
     prompt = prompt + _rank_context_suffix()
     data = await llm_json_from_user_prompt(prompt, temperature=0.1)
 
-    pool_by_code = {str(x.get("code", "")).strip(): x for x in pool if x.get("code")}
+    pool_by_code = {str(x.get("code", "")).strip(): x for x in pool_list if x.get("code")}
     allowed_pool = set(pool_by_code.keys())
     valid_csv = icd_catalog.all_valid_codes()
 
     def _fallback_slice() -> List[Dict[str, Any]]:
         fb: List[Dict[str, Any]] = []
-        for x in pool[:3]:
+        for x in pool_list[:3]:
             code = str(x.get("code", "")).strip()
             if not code or code not in valid_csv:
                 continue

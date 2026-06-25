@@ -61,6 +61,16 @@ class Settings(BaseSettings):
     sse_ping_interval_sec: float = 15.0
     llm_prompt_variant: str = "v1"
 
+    # --- 粗排（分组LLM排序）---
+    coarse_rank_enabled: bool = True
+    coarse_rank_threshold: int = 10     # 候选数超过此值才触发LLM粗排
+    coarse_rank_group_size: int = 6     # 每组候选数
+    coarse_rank_top_k: int = 4          # 每组取出的条数
+    coarse_rank_llm_temperature: float = 0.15
+
+    # --- 精排并行 ---
+    fine_rank_parallel: bool = True     # 是否并行调用三专家
+
     # --- 医学知识 RAG（PostgreSQL + pgvector + BGE-M3）；空 URL 则知识卡不走向量检索 ---
     medical_kb_pg_url: str = "postgresql://postgres:123@127.0.0.1:5432/medical_rag"
     medical_kb_top_k: int = 2

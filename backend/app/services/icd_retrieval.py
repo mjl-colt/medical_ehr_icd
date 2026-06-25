@@ -1,6 +1,7 @@
-"""基于实体与病历结构的加权 ICD 检索查询构造；可选 FAISS RAG（输入仅知识卡，输出 ICD 候选，与 CSV 合并）。"""
+"""基于实体与病历结构的加权 ICD 检索查询构造；可选 FAISS RAG（输入仅知识卡，输出 ICD 候选，与 CSV 合并）；支持分组LLM粗排。"""
 from __future__ import annotations
 
+import random
 import re
 from typing import Any, Dict, List, Mapping, Tuple
 
@@ -9,6 +10,9 @@ from app.services import icd_catalog
 from app.services.icd_rag_prepare import strip_markdown_to_plain
 
 logger = get_logger("icd_retrieval")
+
+# 候选数超过此阈值才触发LLM粗排分组
+COARSE_RANK_THRESHOLD = 10
 
 # (实体 source|section, 乘数)
 _WEIGHT_HINTS: List[Tuple[str, float]] = [
@@ -150,56 +154,216 @@ def merge_icd_candidate_sources(
     return merged[:max_total]
 
 
-def retrieve_candidates(state: Mapping[str, Any], max_total: int = 12) -> List[Dict[str, Any]]:
+# ===== 分组粗排 =====
+
+def group_candidates_for_coarse_rank(
+    candidates: List[Dict[str, Any]],
+    *,
+    group_size: int = 6,
+    top_k_per_group: int = 4,
+) -> List[List[Dict[str, Any]]] | None:
+    """将候选随机分组，用于并行LLM粗排。
+
+    Returns:
+        分组列表；若候选数 <= COARSE_RANK_THRESHOLD 则返回 None（跳过粗排）。
+        分组确保 组数 × top_k_per_group >= 10。
+    """
+    if len(candidates) <= COARSE_RANK_THRESHOLD:
+        return None
+
+    # 确保 组数 * topK >= 10
+    min_groups = max(2, (COARSE_RANK_THRESHOLD + 1 + top_k_per_group - 1) // top_k_per_group)
+    per_group = max(3, min(group_size, (len(candidates) + min_groups - 1) // min_groups))
+    # 调整组数使每组大小尽量均匀
+    num_groups = max(min_groups, (len(candidates) + per_group - 1) // per_group)
+    if num_groups < 2:
+        return None
+
+    # 随机打散后按组分配
+    shuffled = list(candidates)
+    random.shuffle(shuffled)
+
+    groups: list[list[dict[str, Any]]] = []
+    for i in range(0, len(shuffled), per_group):
+        group = shuffled[i : i + per_group]
+        if len(group) >= 2:  # 组内至少2条才有排序意义
+            groups.append(group)
+
+    if len(groups) < 2:
+        return None
+
+    # 验证 product 条件
+    actual_product = len(groups) * top_k_per_group
+    if actual_product < COARSE_RANK_THRESHOLD:
+        return None
+
+    return groups
+
+
+def validate_llm_rank_result(
+    llm_output: Any,
+    candidates: List[Dict[str, Any]],
+    *,
+    top_k: int = 4,
+) -> List[Dict[str, Any]]:
+    """校验LLM排序输出，过滤非法code，缺失时回退为原候选topK。
+
+    兼容 list 和 {"items": [...]} 两种格式。
+    """
+    if isinstance(llm_output, dict) and "items" in llm_output:
+        items = llm_output.get("items") or []
+    elif isinstance(llm_output, list):
+        items = llm_output
+    else:
+        return candidates[:top_k]
+
+    if not isinstance(items, list) or len(items) == 0:
+        return candidates[:top_k]
+
+    valid_codes = {str(c.get("code", "")).strip() for c in candidates if c.get("code")}
+    if not valid_codes:
+        return candidates[:top_k]
+
+    code_map = {str(c.get("code", "")).strip(): c for c in candidates if c.get("code")}
+    seen: set[str] = set()
+    validated: list[dict[str, Any]] = []
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get("code", "")).strip()
+        if not code or code not in valid_codes or code in seen:
+            continue
+        seen.add(code)
+        ref = code_map[code]
+        try:
+            sc = float(item.get("score", 0.5))
+        except (TypeError, ValueError):
+            sc = 0.5
+        sc = max(0.0, min(1.0, sc))
+        validated.append({
+            "code": code,
+            "name": str(item.get("name") or ref.get("name") or code),
+            "score": sc,
+            "match_query": str(ref.get("match_query") or ref.get("entity") or ""),
+            "match_weight": float(ref.get("match_weight", 1.0)),
+            "match_reason": str(ref.get("match_reason", f"粗排校验/{ref.get('retrieval_source', '')}") or ""),
+        })
+
+    if not validated:
+        return candidates[:top_k]
+    return validated[:top_k]
+
+
+def merge_group_results(
+    group_results: List[List[Dict[str, Any]]],
+    *,
+    top_k_per_group: int = 4,
+) -> List[Dict[str, Any]]:
+    """合并各组粗排结果：按code去重（保留最高score），按score降序排列。"""
+    best: dict[str, dict[str, Any]] = {}
+    for results in group_results:
+        for item in results[:top_k_per_group]:
+            code = str(item.get("code", "")).strip()
+            if not code:
+                continue
+            cur = best.get(code)
+            cur_score = float(cur.get("score", -1.0)) if cur else -1.0
+            new_score = float(item.get("score", 0.0))
+            if cur is None or new_score > cur_score:
+                best[code] = {**item}
+
+    merged = list(best.values())
+    merged.sort(key=lambda x: -float(x.get("score", 0.0)))
+    return merged
+
+
+async def retrieve_candidates(
+    state: Mapping[str, Any],
+    max_total: int = 12,
+) -> List[Dict[str, Any]]:
     from app.core.config import get_settings
 
     s = get_settings()
+    ehr = str(state.get("ehr_text") or "")
     cap = icd_catalog.cap_candidate_total(max_total)
+
+    # ===== 第一步：多路召回 =====
+    recall_cap = max(cap * 3, 36)  # 召回阶段多取，为粗排提供充足候选
     wq = build_weighted_queries(state)
     if not wq:
-        csv_out = icd_catalog.search_icd([state["ehr_text"][:1200]], max_total=cap)
+        csv_out = icd_catalog.search_icd([ehr[:1200]], max_total=recall_cap)
     else:
-        csv_out = icd_catalog.search_icd_weighted(wq, max_total=cap)
+        csv_out = icd_catalog.search_icd_weighted(wq, max_total=recall_cap)
 
-    if not getattr(s, "icd_rag_enabled", False):
-        return csv_out
+    # RAG 路径
+    rag_enabled = getattr(s, "icd_rag_enabled", False)
+    rag_out: list[dict[str, Any]] = []
+    if rag_enabled:
+        try:
+            from app.services import icd_rag_engine
+        except ImportError:
+            logger.warning("ICD RAG 已启用但未安装 faiss/sentence-transformers，仅使用 CSV 检索")
+            rag_enabled = False
 
-    try:
-        from app.services import icd_rag_engine
-    except ImportError:
-        logger.warning("ICD RAG 已启用但未安装 faiss/sentence-transformers，仅使用 CSV 检索")
-        return csv_out
+    if rag_enabled and icd_rag_engine.index_ready():
+        try:
+            rag_wq = build_rag_queries_from_knowledge_cards(
+                state,
+                int(getattr(s, "icd_rag_max_weighted_queries", 22)),
+            )
+            if rag_wq:
+                rag_out = icd_rag_engine.search_weighted_queries(
+                    rag_wq,
+                    top_k=int(getattr(s, "icd_rag_top_k", 12)),
+                    min_similarity=float(getattr(s, "icd_rag_min_similarity", 0.30)),
+                )
+                for r in rag_out:
+                    r["rag_input_kind"] = "knowledge_card"
+                    mr = str(r.get("match_reason") or "")
+                    if mr and not mr.startswith("知识卡"):
+                        r["match_reason"] = f"知识卡→{mr}"[:320]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ICD RAG 检索失败：%s", exc)
 
-    if not icd_rag_engine.index_ready():
-        logger.warning("ICD RAG 已启用但未找到 FAISS 索引，运行 scripts 生成后重试；当前仅 CSV 检索")
-        return csv_out
-
-    try:
-        rag_wq = build_rag_queries_from_knowledge_cards(
-            state,
-            int(getattr(s, "icd_rag_max_weighted_queries", 22)),
-        )
-        if not rag_wq:
-            logger.info("ICD RAG 已启用但当前无有效知识卡文本，跳过向量检索，仅输出 CSV 候选")
-            return csv_out
-        rag_out = icd_rag_engine.search_weighted_queries(
-            rag_wq,
-            top_k=int(getattr(s, "icd_rag_top_k", 12)),
-            min_similarity=float(getattr(s, "icd_rag_min_similarity", 0.30)),
-        )
-        for r in rag_out:
-            r["rag_input_kind"] = "knowledge_card"
-            mr = str(r.get("match_reason") or "")
-            if mr and not mr.startswith("知识卡"):
-                r["match_reason"] = f"知识卡→{mr}"[:320]
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("ICD RAG 检索失败，回退为仅 CSV：%s", exc)
-        return csv_out
-
+    # ===== 第二步：去重合并 + 阈值过滤 =====
     merge_floor = float(getattr(s, "icd_rag_merge_min_score", 0.12))
-    return merge_icd_candidate_sources(
-        csv_out,
-        rag_out,
-        max_total=cap,
-        merge_min_score=merge_floor,
+    if rag_out:
+        merged = merge_icd_candidate_sources(
+            csv_out, rag_out,
+            max_total=recall_cap,
+            merge_min_score=merge_floor,
+        )
+    else:
+        merged = [x for x in csv_out if float(x.get("score", 0.0)) >= merge_floor]
+
+    if not merged:
+        logger.warning("多路召回无结果")
+        return []
+
+    # ===== 第三步：分组LLM粗排 =====
+    coarse_enabled = getattr(s, "coarse_rank_enabled", True)
+    if not coarse_enabled or len(merged) <= COARSE_RANK_THRESHOLD:
+        # 候选数少，跳过粗排，直接截断返回
+        merged.sort(key=lambda x: -float(x.get("score", 0.0)))
+        return merged[:cap]
+
+    try:
+        from app.services import pipeline_llm as _pll  # noqa: PLC0415
+    except ImportError:
+        logger.warning("无法导入pipeline_llm，跳过粗排")
+        merged.sort(key=lambda x: -float(x.get("score", 0.0)))
+        return merged[:cap]
+
+    top_k = int(getattr(s, "coarse_rank_top_k", 4))
+    temp = float(getattr(s, "coarse_rank_llm_temperature", 0.15))
+    ranked = await _pll.coarse_rank_batch(
+        ehr, merged,
+        top_k_per_group=top_k,
+        temperature=temp,
     )
+    if not ranked:
+        merged.sort(key=lambda x: -float(x.get("score", 0.0)))
+        return merged[:cap]
+
+    return ranked[:cap]

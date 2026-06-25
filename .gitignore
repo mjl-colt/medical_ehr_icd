@@ -37,6 +37,10 @@ frontend/dist/
 # Claude Code local config
 .claude/
 CLAUDE.md
+.codegraph/
+
+# Local docs and mock data
+docs/
 
 # Editor and OS files
 .vscode/
