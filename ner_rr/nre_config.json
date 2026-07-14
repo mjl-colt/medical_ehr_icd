@@ -1,17 +1,17 @@
 {
-  "enable_rr": true,
+  "enable_rr": false,
   "rr_types": ["dis", "sym", "dru", "pro"],
   "output_types": ["dis", "sym", "dru", "pro"],
   "type_reference": {
-    "bod": "身体部位",
-    "dep": "科室",
-    "dis": "疾病",
-    "dru": "药物",
-    "equ": "医疗设备",
-    "ite": "检查检验项目",
-    "mic": "微生物",
-    "pro": "医疗程序/操作",
-    "sym": "症状体征"
+    "bod": "body",
+    "dep": "department",
+    "dis": "disease",
+    "dru": "drug",
+    "equ": "equipment",
+    "ite": "exam_item",
+    "mic": "microorganism",
+    "pro": "procedure",
+    "sym": "symptom"
   },
   "common_presets": {
     "all_types": [],

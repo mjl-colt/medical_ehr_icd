@@ -15,6 +15,7 @@ API 模式（终端粘贴）：python run_rr_pipeline.py --api-stdin [--api-outp
 
 聊天接口（OpenAI 兼容，默认 DeepSeek）：代码内 _DEFAULT_LLM_* 为默认值；
   也可用环境变量 LLM_BASE_URL、LLM_API_KEY、LLM_MODEL 覆盖（会自动补 /v1）。
+  多条实体 RR 默认并行，并发数由 RR_MAX_WORKERS 控制（默认 4，范围 1–16）。
 自检：python run_rr_pipeline.py --check-llm
 """
 from __future__ import annotations
@@ -29,6 +30,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
 from tqdm import tqdm
@@ -860,44 +862,106 @@ def extract_dis_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return extract_items_by_types(payload, ["dis"])
 
 
+def _rr_max_workers() -> int:
+    """并行 RR 线程数；环境变量 RR_MAX_WORKERS，默认 4，"""
+    raw = os.environ.get("RR_MAX_WORKERS", "4")
+    try:
+        n = int(raw)
+    except ValueError:
+        n = 4
+    return max(1, min(n, 16))
+
+
+def _process_single_rr_item(item: dict[str, Any]) -> dict[str, Any]:
+    span = (item.get("span") or item.get("raw") or "").strip()
+    entity_type = str(item.get("type", "dis")).strip().lower() or "dis"
+    if not span:
+        return {**item, "normalized_result": "", "RR": []}
+    rr_list, norm_str = rr_pipeline_for_single_mention(
+        span, span, entity_type=entity_type
+    )
+    return {
+        **item,
+        "normalized_result": norm_str,
+        "RR": rr_list,
+    }
+
+
+def _process_api_payload_rr_sequential(
+    items: list[dict[str, Any]],
+    *,
+    sleep_s: float,
+) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    for item in tqdm(items, desc="api:entity_rr", file=sys.stderr, mininterval=0.3):
+        results.append(_process_single_rr_item(item))
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+    return results
+
+
+def _process_api_payload_rr_parallel(
+    items: list[dict[str, Any]],
+    *,
+    max_workers: int,
+) -> list[dict[str, Any]]:
+    results: list[dict[str, Any] | None] = [None] * len(items)
+    workers = min(max_workers, len(items))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        future_to_idx = {
+            pool.submit(_process_single_rr_item, item): idx
+            for idx, item in enumerate(items)
+        }
+        for fut in tqdm(
+            as_completed(future_to_idx),
+            total=len(items),
+            desc="api:entity_rr",
+            file=sys.stderr,
+            mininterval=0.3,
+        ):
+            idx = future_to_idx[fut]
+            results[idx] = fut.result()
+    out: list[dict[str, Any]] = []
+    for row in results:
+        if row is None:
+            raise RuntimeError("RR 并行任务未完整返回")
+        out.append(row)
+    return out
+
+
 def process_api_payload_rr(
     payload: dict[str, Any],
     *,
     rr_types: list[str] | tuple[str, ...] | None = None,
     sleep_s: float = 0.0,
+    max_workers: int | None = None,
 ) -> list[dict[str, Any]]:
     """
-    对 API 包中指定 type 的 span 逐条跑 RR（默认 dis/sym/dru/pro）。
+    对 API 包中指定 type 的 span 跑 RR（默认 dis/sym/dru/pro）。
+    多条实体时默认并行调用 LLM（RR_MAX_WORKERS 或 max_workers，默认 4）。
     每条输出在原有字段基础上增加 normalized_result（## 拼接）与 RR（分割列表）。
     """
     types = tuple(rr_types) if rr_types is not None else DEFAULT_RR_TYPES
-    results: list[dict[str, Any]] = []
     items = extract_items_by_types(payload, types)
+    if not items:
+        return []
+
+    workers = max_workers if max_workers is not None else _rr_max_workers()
     type_label = "/".join(types)
+    if len(items) == 1 or workers <= 1:
+        log(
+            f"[api] 共 {len(items)} 条 type∈{{{type_label}}}，"
+            "串行调用 LLM…"
+        )
+        sys.stderr.flush()
+        return _process_api_payload_rr_sequential(items, sleep_s=sleep_s)
+
     log(
         f"[api] 共 {len(items)} 条 type∈{{{type_label}}}，"
-        "开始逐条调用 LLM（每条会打印 [LLM] 日志）…"
+        f"并行 {min(workers, len(items))} 路调用 LLM…"
     )
     sys.stderr.flush()
-    for item in tqdm(items, desc="api:entity_rr", file=sys.stderr, mininterval=0.3):
-        span = (item.get("span") or item.get("raw") or "").strip()
-        entity_type = str(item.get("type", "dis")).strip().lower() or "dis"
-        if not span:
-            row = {**item, "normalized_result": "", "RR": []}
-            results.append(row)
-            continue
-        rr_list, norm_str = rr_pipeline_for_single_mention(
-            span, span, entity_type=entity_type
-        )
-        row = {
-            **item,
-            "normalized_result": norm_str,
-            "RR": rr_list,
-        }
-        results.append(row)
-        if sleep_s > 0:
-            time.sleep(sleep_s)
-    return results
+    return _process_api_payload_rr_parallel(items, max_workers=workers)
 
 
 def process_api_payload_dis_rr(

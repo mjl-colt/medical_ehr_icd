@@ -51,10 +51,11 @@ def reset_client() -> None:
     _client = None
 
 
-def _deepseek_extra_kwargs() -> Dict[str, Any]:
+def _deepseek_extra_kwargs(*, thinking: bool | None = None) -> Dict[str, Any]:
     s = get_settings()
+    enabled = s.llm_deepseek_thinking if thinking is None else bool(thinking)
     extra: Dict[str, Any] = {}
-    if s.llm_deepseek_thinking:
+    if enabled:
         extra["reasoning_effort"] = s.llm_deepseek_reasoning_effort
         extra["extra_body"] = {"thinking": {"type": "enabled"}}
     return extra
@@ -65,6 +66,7 @@ async def chat_completion_text(
     *,
     stream: bool,
     temperature: float = 0.15,
+    thinking: bool | None = None,
 ) -> str:
     """非流式：返回完整文本。流式：聚合 delta.content 后返回（用于 JSON 解析等）。"""
     client = get_async_client()
@@ -75,7 +77,7 @@ async def chat_completion_text(
         "temperature": temperature,
         "stream": stream,
     }
-    kwargs.update(_deepseek_extra_kwargs())
+    kwargs.update(_deepseek_extra_kwargs(thinking=thinking))
 
     try:
         if not stream:

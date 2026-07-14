@@ -2,15 +2,20 @@
 from __future__ import annotations
 
 import logging
+import time
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from psycopg import errors as pg_errors
 
 from app.core.config import get_settings
 from app.services.db_pgvector import connect_pg
 
 logger = logging.getLogger(__name__)
 _RERANK_UNAVAILABLE_REASON: Optional[str] = None
+_RERANK_LOCK = threading.Lock()
 
 
 def to_pgvector_text(vec: List[float]) -> str:
@@ -126,6 +131,19 @@ def search_chunks_bm25(
 
     filters = " AND ".join(where_clauses)
     filter_sql = f"AND {filters}" if filters else ""
+    s = get_settings()
+    include_rag_text_like = bool(getattr(s, "medical_kb_bm25_include_rag_text_like", False))
+    statement_timeout_ms = max(0, int(getattr(s, "medical_kb_bm25_statement_timeout_ms", 5000)))
+    rag_text_like_score_sql = (
+        "WHEN coalesce(rag_text, '') ILIKE %(like_query)s THEN 0.15"
+        if include_rag_text_like
+        else ""
+    )
+    rag_text_like_where_sql = (
+        "OR coalesce(rag_text, '') ILIKE %(like_query)s"
+        if include_rag_text_like
+        else ""
+    )
 
     sql = f"""
     WITH q AS (
@@ -150,7 +168,7 @@ def search_chunks_bm25(
             + CASE
                 WHEN coalesce(title, '') ILIKE %(like_query)s THEN 0.35
                 WHEN coalesce(embedding_text, '') ILIKE %(like_query)s THEN 0.25
-                WHEN coalesce(rag_text, '') ILIKE %(like_query)s THEN 0.15
+                {rag_text_like_score_sql}
                 ELSE 0
               END
         ) AS bm25_score
@@ -159,7 +177,7 @@ def search_chunks_bm25(
         to_tsvector('simple', coalesce(title, '') || ' ' || coalesce(embedding_text, '') || ' ' || coalesce(rag_text, '')) @@ q.tsq
         OR coalesce(title, '') ILIKE %(like_query)s
         OR coalesce(embedding_text, '') ILIKE %(like_query)s
-        OR coalesce(rag_text, '') ILIKE %(like_query)s
+        {rag_text_like_where_sql}
     )
     {filter_sql}
     ORDER BY bm25_score DESC
@@ -169,8 +187,17 @@ def search_chunks_bm25(
     try:
         with connect_pg(db_url) as conn:
             with conn.cursor() as cur:
+                if statement_timeout_ms > 0:
+                    cur.execute("SELECT set_config('statement_timeout', %s, true)", (f"{statement_timeout_ms}ms",))
                 cur.execute(sql, params)
                 rows = cur.fetchall()
+    except pg_errors.QueryCanceled:
+        logger.warning(
+            "medical_knowledge_chunks bm25 search timed out after %sms; use vector/RRF fallback: %s",
+            statement_timeout_ms,
+            q,
+        )
+        return []
     except Exception:
         logger.exception("medical_knowledge_chunks bm25 search failed")
         return []
@@ -288,6 +315,16 @@ def _looks_like_local_path(value: str) -> bool:
     )
 
 
+def _score_rerank_pairs(
+    pairs: List[Tuple[str, str]],
+    *,
+    batch_size: int,
+) -> List[float]:
+    # FlagReranker/torch inference is not guaranteed to be thread-safe.
+    with _RERANK_LOCK:
+        return get_reranker_singleton().score(pairs, batch_size=max(1, batch_size))
+
+
 def rerank_hits(
     query_text: str,
     hits: List[Dict[str, Any]],
@@ -311,7 +348,7 @@ def rerank_hits(
         for h in hits
     ]
     try:
-        scores = get_reranker_singleton().score(pairs, batch_size=max(1, batch_size))
+        scores = _score_rerank_pairs(pairs, batch_size=batch_size)
     except Exception as exc:
         _RERANK_UNAVAILABLE_REASON = str(exc)
         logger.warning(
@@ -333,7 +370,66 @@ def rerank_hits(
     return reranked[:top_k]
 
 
-def search_chunks_hybrid(
+def rerank_hits_grouped(
+    query_hit_groups: List[Tuple[str, List[Dict[str, Any]]]],
+    *,
+    top_k: int,
+    min_score: float = 0.0,
+    batch_size: int = 12,
+) -> List[List[Dict[str, Any]]]:
+    """Batch rerank several entity candidate lists without changing ranking semantics."""
+    global _RERANK_UNAVAILABLE_REASON
+    if top_k <= 0:
+        return [[] for _ in query_hit_groups]
+    if _RERANK_UNAVAILABLE_REASON:
+        return [hits[:top_k] for _, hits in query_hit_groups]
+
+    flat_pairs: List[Tuple[str, str]] = []
+    spans: List[Tuple[int, int]] = []
+    for query_text, hits in query_hit_groups:
+        q = (query_text or "").strip()
+        start = len(flat_pairs)
+        if q and hits:
+            flat_pairs.extend(
+                (
+                    q,
+                    str(h.get("rag_text") or h.get("embedding_text") or h.get("title") or "")[:4000],
+                )
+                for h in hits
+            )
+        spans.append((start, len(flat_pairs)))
+
+    if not flat_pairs:
+        return [[] for _ in query_hit_groups]
+
+    try:
+        flat_scores = _score_rerank_pairs(flat_pairs, batch_size=batch_size)
+    except Exception as exc:
+        _RERANK_UNAVAILABLE_REASON = str(exc)
+        logger.warning(
+            "medical knowledge rerank disabled for this process; use fused candidates directly: %s",
+            _RERANK_UNAVAILABLE_REASON,
+        )
+        return [hits[:top_k] for _, hits in query_hit_groups]
+
+    results: List[List[Dict[str, Any]]] = []
+    for (_, hits), (start, end) in zip(query_hit_groups, spans):
+        scores = flat_scores[start:end]
+        reranked: List[Dict[str, Any]] = []
+        for hit, score in zip(hits, scores):
+            if score < min_score:
+                continue
+            row = dict(hit)
+            row["rerank_score"] = score
+            reranked.append(row)
+        reranked.sort(key=lambda x: float(x.get("rerank_score", 0.0)), reverse=True)
+        for rank, row in enumerate(reranked, start=1):
+            row["rank"] = rank
+        results.append(reranked[:top_k])
+    return results
+
+
+def search_chunks_hybrid_candidates(
     db_url: str,
     query_text: str,
     query_embedding: List[float],
@@ -344,11 +440,9 @@ def search_chunks_hybrid(
     candidate_top_k: int = 12,
     source: Optional[str] = None,
     disease_group: Optional[str] = None,
-    rerank_enabled: bool = True,
-    rerank_min_score: float = 0.0,
-    rerank_batch_size: int = 12,
     rrf_k: int = 60,
 ) -> List[Dict[str, Any]]:
+    retrieval_t0 = time.perf_counter()
     vector_hits = search_chunks(
         db_url=db_url,
         query_embedding=query_embedding,
@@ -371,7 +465,61 @@ def search_chunks_hybrid(
         rrf_k=rrf_k,
         limit=max(candidate_top_k, final_top_k),
     )
+    retrieval_elapsed = time.perf_counter() - retrieval_t0
+    print(
+        f"[timing] krc.search.retrieval query={query_text!r} vector_hits={len(vector_hits)} bm25_hits={len(bm25_hits)} fused_hits={len(fused)} elapsed={retrieval_elapsed:.3f}s",
+        flush=True,
+    )
+    return fused
+
+
+def search_chunks_hybrid(
+    db_url: str,
+    query_text: str,
+    query_embedding: List[float],
+    *,
+    final_top_k: int = 2,
+    vector_top_k: int = 8,
+    bm25_top_k: int = 8,
+    candidate_top_k: int = 12,
+    source: Optional[str] = None,
+    disease_group: Optional[str] = None,
+    rerank_enabled: bool = True,
+    rerank_min_score: float = 0.0,
+    rerank_batch_size: int = 12,
+    rrf_k: int = 60,
+) -> List[Dict[str, Any]]:
+    total_t0 = time.perf_counter()
+    retrieval_t0 = time.perf_counter()
+    vector_hits = search_chunks(
+        db_url=db_url,
+        query_embedding=query_embedding,
+        top_k=vector_top_k,
+        source=source,
+        disease_group=disease_group,
+    )
+    for hit in vector_hits:
+        hit["retrieval_source"] = "vector"
+
+    bm25_hits = search_chunks_bm25(
+        db_url=db_url,
+        query_text=query_text,
+        top_k=bm25_top_k,
+        source=source,
+        disease_group=disease_group,
+    )
+    fused = rrf_fuse(
+        (("vector", vector_hits), ("bm25", bm25_hits)),
+        rrf_k=rrf_k,
+        limit=max(candidate_top_k, final_top_k),
+    )
+    retrieval_elapsed = time.perf_counter() - retrieval_t0
+    print(
+        f"[timing] krc.search.retrieval query={query_text!r} vector_hits={len(vector_hits)} bm25_hits={len(bm25_hits)} fused_hits={len(fused)} elapsed={retrieval_elapsed:.3f}s",
+        flush=True,
+    )
     if rerank_enabled:
+        rerank_t0 = time.perf_counter()
         ranked = rerank_hits(
             query_text,
             fused,
@@ -379,9 +527,28 @@ def search_chunks_hybrid(
             min_score=rerank_min_score,
             batch_size=rerank_batch_size,
         )
+        rerank_elapsed = time.perf_counter() - rerank_t0
+        print(
+            f"[timing] krc.search.rerank query={query_text!r} input_hits={len(fused)} output_hits={len(ranked)} elapsed={rerank_elapsed:.3f}s",
+            flush=True,
+        )
         if ranked:
+            print(
+                f"[timing] krc.search.total query={query_text!r} elapsed={time.perf_counter() - total_t0:.3f}s",
+                flush=True,
+            )
             return ranked
-    return fused[:final_top_k]
+    else:
+        print(
+            f"[timing] krc.search.rerank query={query_text!r} enabled=false elapsed=0.000s",
+            flush=True,
+        )
+    result = fused[:final_top_k]
+    print(
+        f"[timing] krc.search.total query={query_text!r} elapsed={time.perf_counter() - total_t0:.3f}s",
+        flush=True,
+    )
+    return result
 
 
 def join_rag_texts_only(hits: List[Dict[str, Any]]) -> str:

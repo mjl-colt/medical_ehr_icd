@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any, AsyncGenerator, Callable, Dict, List, Tuple
 
 from app.agents import nodes
@@ -63,6 +64,51 @@ async def run_icd_pipeline(ehr_text: str) -> AsyncGenerator[Dict[str, Any], None
         if key == "outpatient" and settings.fast_mode:
             continue
         yield {"event": "step", "data": json.dumps({"node": sse_node, "status": "running"}, ensure_ascii=False)}
+        step_t0 = time.perf_counter()
+        if key == "kcr":
+            try:
+                cards: Dict[str, str] = {}
+                card_keys: list[str] = []
+                for n in state.get("normalized") or []:
+                    card_key = str(n.get("normalized") or n.get("raw") or "").strip()
+                    if card_key:
+                        card_keys.append(card_key)
+                unique = list(dict.fromkeys(card_keys))
+                if unique:
+                    async for ent, md in pipeline_llm.knowledge_cards_stream(state["ehr_text"], unique):
+                        cards[ent] = md
+                        yield {
+                            "event": "card",
+                            "data": json.dumps({"entity": ent, "markdown": md}, ensure_ascii=False),
+                        }
+                        await asyncio.sleep(0)
+                ordered_cards = {k: cards[k] for k in unique if k in cards}
+                delta = {"knowledge_cards": ordered_cards}
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("pipeline step failed: %s", key)
+                yield {
+                    "event": "error",
+                    "data": json.dumps({"message": f"{key} step failed: {exc}"}, ensure_ascii=False),
+                }
+                yield {"event": "done", "data": "{}"}
+                return
+            step_elapsed = time.perf_counter() - step_t0
+            print(
+                f"[timing] stage={key} node={sse_node} elapsed={step_elapsed:.3f}s",
+                flush=True,
+            )
+            logger.info(
+                "[timing] stage=%s node=%s elapsed=%.3fs",
+                key,
+                sse_node,
+                step_elapsed,
+            )
+            state.update(delta)
+            yield {"event": "step", "data": json.dumps({"node": sse_node, "status": "done"}, ensure_ascii=False)}
+            await asyncio.sleep(0.05)
+            continue
         try:
             if key == "coordinator":
                 delta = await fn(state, fast_mode=settings.fast_mode)
@@ -78,6 +124,17 @@ async def run_icd_pipeline(ehr_text: str) -> AsyncGenerator[Dict[str, Any], None
             }
             yield {"event": "done", "data": "{}"}
             return
+        step_elapsed = time.perf_counter() - step_t0
+        print(
+            f"[timing] stage={key} node={sse_node} elapsed={step_elapsed:.3f}s",
+            flush=True,
+        )
+        logger.info(
+            "[timing] stage=%s node=%s elapsed=%.3fs",
+            key,
+            sse_node,
+            step_elapsed,
+        )
 
         state.update(delta)
 

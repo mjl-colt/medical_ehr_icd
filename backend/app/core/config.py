@@ -12,11 +12,11 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./icd.db"
 
     # DeepSeek / OpenAI 兼容：与官方 SDK 一致，默认 DeepSeek
-    llm_base_url: str = "https://api.deepseek.com"
-    llm_api_key: str = ""
+    llm_base_url: str = "https://ai.yxkl.cloud/v1"
+    llm_api_key: str = "sk-qrDeaqMdkR5nqq7adVOgukkjuEuSVOu1A6Hyi3wrRP5O2pRv"
     # 可选：与官方示例一致的环境变量名
     deepseek_api_key: str = ""
-    llm_model: str = "deepseek-v4-pro"
+    llm_model: str = "Deepseek-v4-pro"
 
     # DeepSeek 思考链（与官方 extra_body + reasoning_effort 对齐；若接口报错会自动降级重试）
     llm_deepseek_thinking: bool = True
@@ -72,19 +72,24 @@ class Settings(BaseSettings):
     fine_rank_parallel: bool = True     # 是否并行调用三专家
 
     # --- 医学知识 RAG（PostgreSQL + pgvector + BGE-M3）；空 URL 则知识卡不走向量检索 ---
-    medical_kb_pg_url: str = "postgresql://postgres:123@127.0.0.1:5432/medical_rag"
+    medical_kb_pg_url: str = "postgresql://postgres:123@114.213.214.250:5432/medical_rag"
     medical_kb_top_k: int = 2
     medical_kb_source: str = ""
     medical_kb_disease_group: str = ""
     medical_kb_vector_top_k: int = 8
     medical_kb_bm25_top_k: int = 8
+    medical_kb_bm25_statement_timeout_ms: int = 5000
+    medical_kb_bm25_include_rag_text_like: bool = False
     medical_kb_candidate_top_k: int = 12
+    medical_kb_rag_parallel_workers: int = 4
     medical_kb_rerank_enabled: bool = True
-    medical_kb_rerank_model_name: str = "D:/models/bge-reranker-v2-m3"
+    medical_kb_rerank_model_name: str = "D:/develop/code/medical_ehr_icd/models/bge-reranker-v2-m3"
     medical_kb_rerank_min_score: float = 0.0
     medical_kb_rerank_batch_size: int = 12
     medical_kb_rrf_k: int = 60
-    bge_m3_model_name: str = "D:/models/bge-m3"
+    knowledge_card_llm_thinking: bool = False
+    knowledge_card_llm_parallel_workers: int = 3
+    bge_m3_model_name: str = "D:/develop/code/medical_ehr_icd/models/bge-m3"
     bge_m3_use_fp16: bool = False
     bge_m3_max_length: int = 512
 
