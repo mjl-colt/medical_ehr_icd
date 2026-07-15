@@ -130,7 +130,7 @@ class TestValidateRankResult:
             {"code": "A01.001", "name": "伤寒", "score": 0.9},
         ]
         result = validate_llm_rank_result(llm_output, candidates, top_k=4)
-        assert len(result) == 1
+        assert len(result) == 2
         assert result[0]["code"] == "A01.001"
 
     def test_invalid_codes_filtered(self):
@@ -181,7 +181,7 @@ class TestValidateRankResult:
             {"code": candidates[0]["code"], "name": candidates[0]["name"], "score": 0.95},
         ]}
         result = validate_llm_rank_result(llm_output, candidates, top_k=4)
-        assert len(result) == 1
+        assert len(result) == 4
 
 
 # ===== 合并逻辑测试 =====

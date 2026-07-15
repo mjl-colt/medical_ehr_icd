@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal, Optional
 
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from typing_extensions import Annotated
 
 
 class Settings(BaseSettings):
@@ -34,12 +37,23 @@ class Settings(BaseSettings):
     icd_data_file: str = ""
     # ICD 语义检索（FAISS + sentence-transformers）；默认关闭，避免无索引/torch 环境报错
     icd_rag_enabled: bool = False
+    # 显式消融模式优先；auto 保持旧 ICD_RAG_ENABLED 兼容语义
+    icd_retrieval_mode: Literal["auto", "csv", "rag", "dual"] = "auto"
+    icd_rag_unavailable_policy: Literal["error", "empty", "fallback_csv"] = "fallback_csv"
+    icd_recall_pool_size: Annotated[int, Field(ge=1, le=500)] = 36
+    icd_candidate_output_limit: Annotated[int, Field(ge=1, le=100)] = 12
+    icd_csv_query_limit: Annotated[int, Field(ge=1, le=100)] = 18
+    icd_csv_per_query_cap: Annotated[int, Field(ge=1, le=500)] = 14
+    icd_csv_hit_min_score: Annotated[float, Field(ge=0.0, le=1.0)] = 0.008
+    icd_csv_supplement_min_score: Annotated[float, Field(ge=0.0, le=1.0)] = 0.012
+    icd_csv_min_score: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
+    icd_merge_min_score: Annotated[Optional[float], Field(ge=0.0, le=1.0)] = None
     # GTE 系多语种嵌入（中文 ICD 友好）；可改为其它 HuggingFace 句向量模型
     icd_rag_embed_model: str = "Alibaba-NLP/gte-multilingual-base"
-    icd_rag_top_k: int = 12
-    icd_rag_min_similarity: float = 0.30
-    icd_rag_merge_min_score: float = 0.12
-    icd_rag_max_weighted_queries: int = 22  # 最多参与向量检索的知识卡条数（每卡一条查询）
+    icd_rag_top_k: Annotated[int, Field(ge=1, le=500)] = 12
+    icd_rag_min_similarity: Annotated[float, Field(ge=-1.0, le=1.0)] = 0.30
+    icd_rag_merge_min_score: Annotated[float, Field(ge=0.0, le=1.0)] = 0.12
+    icd_rag_max_weighted_queries: Annotated[int, Field(ge=0, le=500)] = 22
     icd_rag_index_path: str = ""
     icd_rag_meta_path: str = ""
     icd_rag_device: str = ""
@@ -63,13 +77,30 @@ class Settings(BaseSettings):
 
     # --- 粗排（分组LLM排序）---
     coarse_rank_enabled: bool = True
-    coarse_rank_threshold: int = 10     # 候选数超过此值才触发LLM粗排
-    coarse_rank_group_size: int = 6     # 每组候选数
-    coarse_rank_top_k: int = 4          # 每组取出的条数
-    coarse_rank_llm_temperature: float = 0.15
+    coarse_rank_threshold: Annotated[int, Field(ge=0, le=500)] = 10
+    coarse_rank_group_size: Annotated[int, Field(ge=2, le=100)] = 10
+    coarse_rank_top_k: Annotated[int, Field(ge=1, le=100)] = 4
+    coarse_rank_selection_mode: Literal["target", "fixed"] = "target"
+    coarse_rank_target_total: Annotated[int, Field(ge=1, le=100)] = 10
+    coarse_rank_min_per_group: Annotated[int, Field(ge=1, le=100)] = 3
+    coarse_rank_grouping_strategy: Literal[
+        "random", "sequential", "score_round_robin", "source_round_robin"
+    ] = "random"
+    coarse_rank_random_seed: int = 0
+    coarse_rank_llm_temperature: Annotated[float, Field(ge=0.0, le=2.0)] = 0.15
+    coarse_rank_prompt_variant: Literal["v1", "v2_no_example", "v2_example"] = "v2_example"
 
-    # --- 精排并行 ---
-    fine_rank_parallel: bool = True     # 是否并行调用三专家
+    # --- 精排消融 ---
+    fine_rank_parallel: bool = True  # 旧开关：auto兼容时映射到并行/串行
+    fine_rank_mode: Literal["independent_parallel", "independent_serial", "cascade"] = "independent_parallel"
+    fine_rank_agents: str = "expert,clinician,outpatient"
+    fine_rank_order: str = "expert,clinician,outpatient"
+
+    # --- 仲裁消融 ---
+    coordinator_strategy: Literal["llm", "average", "max", "rrf", "vote"] = "llm"
+    coordinator_rrf_k: Annotated[int, Field(ge=1, le=1000)] = 60
+    final_code_min: Annotated[int, Field(ge=2, le=5)] = 2
+    final_code_max: Annotated[int, Field(ge=2, le=5)] = 5
 
     # --- 医学知识 RAG（PostgreSQL + pgvector + BGE-M3）；空 URL 则知识卡不走向量检索 ---
     medical_kb_pg_url: str = "postgresql://postgres:123@127.0.0.1:5432/medical_rag"
@@ -87,6 +118,49 @@ class Settings(BaseSettings):
     bge_m3_model_name: str = "D:/models/bge-m3"
     bge_m3_use_fp16: bool = False
     bge_m3_max_length: int = 512
+
+    @property
+    def icd_retrieval_mode_effective(self) -> str:
+        if self.icd_retrieval_mode != "auto":
+            return self.icd_retrieval_mode
+        return "dual" if self.icd_rag_enabled else "csv"
+
+    @property
+    def icd_merge_min_score_effective(self) -> float:
+        if self.icd_merge_min_score is not None:
+            return float(self.icd_merge_min_score)
+        return float(self.icd_rag_merge_min_score)
+
+    @staticmethod
+    def _parse_roles(value: str) -> tuple[str, ...]:
+        return tuple(part.strip().lower() for part in value.split(",") if part.strip())
+
+    @property
+    def fine_rank_agents_list(self) -> tuple[str, ...]:
+        return self._parse_roles(self.fine_rank_agents)
+
+    @property
+    def fine_rank_order_list(self) -> tuple[str, ...]:
+        return self._parse_roles(self.fine_rank_order)
+
+    @model_validator(mode="after")
+    def validate_ablation_configuration(self) -> "Settings":
+        allowed = {"expert", "clinician", "outpatient"}
+        agents = self.fine_rank_agents_list
+        order = self.fine_rank_order_list
+        if not agents or len(set(agents)) != len(agents) or any(x not in allowed for x in agents):
+            raise ValueError("FINE_RANK_AGENTS 必须是 expert/clinician/outpatient 的非空不重复子集")
+        if len(set(order)) != len(order) or any(x not in allowed for x in order):
+            raise ValueError("FINE_RANK_ORDER 包含非法或重复角色")
+        if set(order) != set(agents) or len(order) != len(agents):
+            raise ValueError("FINE_RANK_ORDER 必须恰好排列全部启用的 FINE_RANK_AGENTS")
+        if self.coarse_rank_min_per_group > self.coarse_rank_group_size:
+            raise ValueError("COARSE_RANK_MIN_PER_GROUP 不能超过 COARSE_RANK_GROUP_SIZE")
+        if self.coarse_rank_top_k > self.coarse_rank_group_size:
+            raise ValueError("COARSE_RANK_TOP_K 不能超过 COARSE_RANK_GROUP_SIZE")
+        if self.final_code_min > self.final_code_max:
+            raise ValueError("FINAL_CODE_MIN 不能超过 FINAL_CODE_MAX")
+        return self
 
     @property
     def llm_credential(self) -> str:

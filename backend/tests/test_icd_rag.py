@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import pytest
+
 from app.services.icd_rag_prepare import build_semantic_text, strip_markdown_to_plain
+from app.services import icd_rag_engine
 from app.services.icd_retrieval import (
     build_rag_queries_from_knowledge_cards,
     merge_icd_candidate_sources,
@@ -48,7 +51,32 @@ def test_build_rag_queries_only_from_knowledge_cards():
     assert "胃黏膜" in q0 or "慢性" in q0
 
 
-def test_retrieve_candidates_csv_only_without_rag_flag(monkeypatch):
+def test_load_faiss_rejects_index_meta_count_mismatch(monkeypatch, tmp_path):
+    class FakeIndex:
+        d = 3
+        ntotal = 2
+
+    class FakeFaiss:
+        @staticmethod
+        def read_index(path):
+            return FakeIndex()
+
+    index_path = tmp_path / "index.bin"
+    meta_path = tmp_path / "meta.json"
+    index_path.write_bytes(b"fake")
+    meta_path.write_text('[{"code": "A"}]', encoding="utf-8")
+
+    monkeypatch.setattr(icd_rag_engine, "resolved_index_path", lambda: index_path)
+    monkeypatch.setattr(icd_rag_engine, "resolved_meta_path", lambda: meta_path)
+    monkeypatch.setitem(__import__("sys").modules, "faiss", FakeFaiss)
+    icd_rag_engine.reset_rag_cache()
+
+    with pytest.raises(ValueError, match="数量不一致"):
+        icd_rag_engine._load_faiss_and_meta()
+
+
+@pytest.mark.asyncio
+async def test_retrieve_candidates_csv_only_without_rag_flag(monkeypatch):
     monkeypatch.setenv("ICD_RAG_ENABLED", "false")
     from app.core import config as cfg
 
@@ -58,7 +86,7 @@ def test_retrieve_candidates_csv_only_without_rag_flag(monkeypatch):
         "normalized": [],
         "knowledge_cards": {},
     }
-    rows = retrieve_candidates(state, max_total=12)
+    rows = await retrieve_candidates(state, max_total=12)
     assert rows
     assert all(r.get("code") for r in rows)
     assert all("match_reason" in r for r in rows)
