@@ -106,11 +106,10 @@ curl -s -X POST "http://114.213.214.250:8001/extract" \
 后台运行示例：
 
 ```bash
-cd /home/yiliao/ner_rr
-conda activate yiliao
-nohup python api.py > ner_rr_api.log 2>&1 &
-tail -f ner_rr_api.log
+cd /home/yiliao/ner_rr && conda activate yiliao && nohup python api.py > api_$(date +%Y%m%d_%H%M).log 2>&1 &
 ```
+
+该命令会在后台启动 `api.py`，并将日志写入当前目录下带时间戳的 `api_YYYYMMDD_HHMM.log` 文件。
 
 确认端口监听：
 
