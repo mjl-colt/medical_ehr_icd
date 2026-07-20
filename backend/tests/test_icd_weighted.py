@@ -3,9 +3,9 @@ from __future__ import annotations
 from app.services.icd_catalog import search_icd_weighted
 
 
-def test_search_icd_weighted_respects_global_cap():
+def test_search_icd_weighted_supports_large_internal_recall_pool():
     rows = search_icd_weighted([("糖尿病", 2.0), ("高血压", 1.5)], max_total=50)
-    assert len(rows) <= 12
+    assert 12 < len(rows) <= 50
 
 
 def test_weighted_has_j20_and_provenance():

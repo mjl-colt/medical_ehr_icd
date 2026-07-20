@@ -6,11 +6,6 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-# 补充召回：与合并查询串的弱 token 交集下限（低于此不入补充列表）
-_WEAK_SUPPLEMENT_SCORE_MIN = 0.012
-# 检索返回条数上限（与 retrieve / 产品侧一致）
-_ICD_CANDIDATE_CAP = 12
-
 # backend/（含 app/、与 uvicorn 工作目录无关的解析锚点）
 _BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
@@ -100,13 +95,12 @@ def score_row(query: str, row: Dict[str, Any]) -> float:
     return min(1.0, base)
 
 
-def _cap_max_total(max_total: int) -> int:
-    return min(_ICD_CANDIDATE_CAP, max(1, int(max_total)))
-
-
 def cap_candidate_total(max_total: int) -> int:
-    """与 retrieve 对齐的候选条数上限（当前 12）。"""
-    return _cap_max_total(max_total)
+    """产品侧最终候选上限；内部召回函数不再强制压到12条。"""
+    from app.core.config import get_settings
+
+    configured = int(get_settings().icd_candidate_output_limit)
+    return min(configured, max(1, int(max_total)))
 
 
 def _combined_query_blob(weighted_queries: List[Tuple[str, float]]) -> str:
@@ -128,6 +122,8 @@ def _iter_weak_supplement_rows(
     weighted_queries: List[Tuple[str, float]],
     exclude_codes: Set[str],
     rows: Tuple[Dict[str, Any], ...],
+    *,
+    min_score: float = 0.012,
 ) -> List[Tuple[float, Dict[str, Any]]]:
     blob = _combined_query_blob(weighted_queries)
     if len(blob) < 2:
@@ -138,7 +134,7 @@ def _iter_weak_supplement_rows(
         if not c or c in exclude_codes:
             continue
         s = score_row(blob, row)
-        if s >= _WEAK_SUPPLEMENT_SCORE_MIN:
+        if s >= min_score:
             scored.append((s, row))
     scored.sort(key=lambda x: -x[0])
     return scored
@@ -148,14 +144,16 @@ def _fallback_flat_weighted(
     weighted_queries: List[Tuple[str, float]],
     *,
     max_total: int,
+    query_limit: int = 18,
+    supplement_min_score: float = 0.012,
 ) -> List[Dict[str, Any]]:
     """无命中阈值时的扁平加权扫描，避免与 search_icd 互相递归。"""
-    max_total = _cap_max_total(max_total)
+    max_total = max(1, int(max_total))
     rows = active_rows()
     if not rows:
         return []
     scored: List[Tuple[float, Dict[str, Any], str]] = []
-    for q_raw, weight in weighted_queries:
+    for q_raw, weight in weighted_queries[:query_limit]:
         q = q_raw.strip()
         if not q:
             continue
@@ -174,7 +172,9 @@ def _fallback_flat_weighted(
     if not merged or merged[0][0] <= 1e-12:
         out_fb: List[Dict[str, Any]] = []
         have_fb: Set[str] = set()
-        for s, row in _iter_weak_supplement_rows(weighted_queries, have_fb, rows):
+        for s, row in _iter_weak_supplement_rows(
+            weighted_queries, have_fb, rows, min_score=supplement_min_score
+        ):
             if len(out_fb) >= max_total:
                 break
             have_fb.add(str(row["code"]))
@@ -219,22 +219,27 @@ def search_icd_weighted(
     *,
     max_total: int = 24,
     per_query_cap: int = 14,
+    query_limit: int = 18,
+    hit_min_score: float = 0.008,
+    supplement_min_score: float = 0.012,
 ) -> List[Dict[str, Any]]:
-    max_total = _cap_max_total(max_total)
+    max_total = max(1, int(max_total))
+    per_query_cap = max(1, int(per_query_cap))
+    query_limit = max(1, int(query_limit))
     rows = active_rows()
     if not rows:
         return []
 
     code_meta: Dict[str, Dict[str, Any]] = {}
 
-    for q_raw, weight in weighted_queries:
+    for q_raw, weight in weighted_queries[:query_limit]:
         q = q_raw.strip()
         if not q or weight <= 0:
             continue
         hits: List[Tuple[float, Dict[str, Any], str]] = []
         for row in rows:
             s = score_row(q, row)
-            if s > 0.008:
+            if s > hit_min_score:
                 hits.append((s * float(weight), row, q))
         hits.sort(key=lambda x: -x[0])
         for comb, row, qhit in hits[:per_query_cap]:
@@ -251,7 +256,12 @@ def search_icd_weighted(
                 prev["trace"].append((qhit[:120], float(weight), comb))
 
     if not code_meta:
-        return _fallback_flat_weighted(weighted_queries, max_total=max_total)
+        return _fallback_flat_weighted(
+            weighted_queries,
+            max_total=max_total,
+            query_limit=query_limit,
+            supplement_min_score=supplement_min_score,
+        )
 
     ranked = sorted(code_meta.items(), key=lambda x: -x[1]["combined"])
     max_c = ranked[0][1]["combined"] if ranked else 1.0
@@ -286,7 +296,9 @@ def search_icd_weighted(
 
     if len(out) < max_total:
         have = {str(x["code"]) for x in out}
-        for s, row in _iter_weak_supplement_rows(weighted_queries, have, rows):
+        for s, row in _iter_weak_supplement_rows(
+            weighted_queries, have, rows, min_score=supplement_min_score
+        ):
             if len(out) >= max_total:
                 break
             code = str(row["code"])

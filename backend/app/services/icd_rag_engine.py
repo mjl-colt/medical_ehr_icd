@@ -31,12 +31,13 @@ def default_rag_dir() -> Path:
     return _backend_root() / "app" / "data" / "rag"
 
 
+
 def resolved_index_path() -> Path:
     s = get_settings()
     raw = (s.icd_rag_index_path or "").strip()
     p = Path(raw) if raw else default_rag_dir() / "icd_faiss.index"
     if not p.is_absolute():
-        p = _backend_root() / p
+        p = (_backend_root() / p).resolve()
     return p
 
 
@@ -45,7 +46,7 @@ def resolved_meta_path() -> Path:
     raw = (s.icd_rag_meta_path or "").strip()
     p = Path(raw) if raw else default_rag_dir() / "icd_faiss_meta.json"
     if not p.is_absolute():
-        p = _backend_root() / p
+        p = (_backend_root() / p).resolve()
     return p
 
 
@@ -68,10 +69,22 @@ def _load_faiss_and_meta() -> None:
     import faiss  # noqa: PLC0415
 
     ip, mp = resolved_index_path(), resolved_meta_path()
-    _index = faiss.read_index(str(ip))
+    loaded_index = faiss.read_index(str(ip))
     with mp.open(encoding="utf-8") as f:
-        _meta = json.load(f)
-    _dim = int(_index.d)
+        loaded_meta = json.load(f)
+    if not isinstance(loaded_meta, list):
+        raise ValueError(f"FAISS 元数据必须是列表: {mp}")
+    index_total = int(getattr(loaded_index, "ntotal", -1))
+    if index_total != len(loaded_meta):
+        raise ValueError(
+            f"FAISS 索引与元数据数量不一致: index={index_total}, meta={len(loaded_meta)}",
+        )
+    dim = int(getattr(loaded_index, "d", 0))
+    if dim <= 0:
+        raise ValueError(f"FAISS 索引维度无效: {dim}")
+    _index = loaded_index
+    _meta = loaded_meta
+    _dim = dim
     logger.info("FAISS 索引已加载: %s 条, dim=%s", len(_meta), _dim)
 
 
@@ -120,6 +133,10 @@ def embed_texts(texts: List[str]) -> np.ndarray:
     arr = np.asarray(vecs, dtype=np.float32)
     if arr.ndim == 1:
         arr = arr.reshape(1, -1)
+    if _dim > 0 and int(arr.shape[1]) != _dim:
+        raise ValueError(
+            f"嵌入模型与 FAISS 索引维度不一致: embedding={arr.shape[1]}, index={_dim}",
+        )
     return arr
 
 

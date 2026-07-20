@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import time
 from typing import Any, Dict, List, TypedDict
 
+from app.core.config import get_settings
 from app.services import icd_retrieval, ner_service, pipeline_llm
+from app.services.ablation_metrics import get_recorder
 
 
 class CodingState(TypedDict, total=False):
@@ -19,8 +23,10 @@ class CodingState(TypedDict, total=False):
     outpatient_rank: List[Dict[str, Any]]
     coordinator_explanation: str
     final_codes: List[Dict[str, Any]]
-    # 内部字段：存储并行精排的asyncio task
+    # 内部字段：固定 runner 槽位间共享精排计划和结果，不进入业务输出/SSE
     _fine_rank_tasks: Dict[str, asyncio.Task]
+    _fine_rank_results: Dict[str, List[Dict[str, Any]]]
+    _fine_rank_plan_task: asyncio.Task
 
 
 async def ner_step(state: CodingState) -> Dict[str, Any]:
@@ -63,53 +69,99 @@ async def retrieve_step(state: CodingState) -> Dict[str, Any]:
     return {"candidates": cands}
 
 
-async def expert_step(state: CodingState) -> Dict[str, Any]:
-    """ICD编码员视角精排。同时启动三个agent的并行任务。"""
-    candidates = state.get("candidates") or []
-    ehr = state["ehr_text"]
+_FINE_RANKERS = {
+    "expert": pipeline_llm.expert_rank,
+    "clinician": pipeline_llm.clinician_rank,
+    "outpatient": pipeline_llm.outpatient_rank,
+}
 
-    # 检查是否已有预创建的任务（防止重复创建）
-    if state.get("_fine_rank_tasks"):
-        tasks = state["_fine_rank_tasks"]
-    else:
-        # 并行启动三个agent
+
+async def _call_ranker(role: str, ehr: str, candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    ranker = getattr(pipeline_llm, f"{role}_rank")
+    result = ranker(ehr, candidates)
+    while inspect.isawaitable(result):
+        result = await result
+    return list(result or [])
+
+
+def _fine_rank_config() -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    s = get_settings()
+    mode = str(getattr(s, "fine_rank_mode", "independent_parallel"))
+    enabled = tuple(getattr(s, "fine_rank_agents_list", ("expert", "clinician", "outpatient")))
+    if bool(getattr(s, "fast_mode", False)):
+        enabled = tuple(role for role in enabled if role != "outpatient")
+    configured_order = tuple(getattr(s, "fine_rank_order_list", enabled))
+    order = tuple(role for role in configured_order if role in enabled)
+    return mode, enabled, order
+
+
+async def _run_fine_rank_plan(state: CodingState) -> Dict[str, List[Dict[str, Any]]]:
+    mode, enabled, order = _fine_rank_config()
+    ehr = state["ehr_text"]
+    candidates = state.get("candidates") or []
+    results: Dict[str, List[Dict[str, Any]]] = {role: [] for role in _FINE_RANKERS}
+    recorder = get_recorder()
+    recorder.record(
+        "fine.plan",
+        {"mode": mode, "enabled": list(enabled), "order": list(order), "candidates": list(candidates)},
+    )
+    started = time.perf_counter()
+
+    if mode == "independent_parallel":
         tasks = {
-            "expert": asyncio.create_task(pipeline_llm.expert_rank(ehr, candidates)),
-            "clinician": asyncio.create_task(pipeline_llm.clinician_rank(ehr, candidates)),
-            "outpatient": asyncio.create_task(pipeline_llm.outpatient_rank(ehr, candidates)),
+            role: asyncio.create_task(_call_ranker(role, ehr, candidates))
+            for role in enabled
         }
         state["_fine_rank_tasks"] = tasks
+        if tasks:
+            values = await asyncio.gather(*tasks.values())
+            for role, value in zip(tasks, values):
+                results[role] = value
+    elif mode == "independent_serial":
+        for role in order:
+            results[role] = await _call_ranker(role, ehr, candidates)
+    elif mode == "cascade":
+        current = candidates
+        for role in order:
+            results[role] = await _call_ranker(role, ehr, current)
+            current = results[role]
+    else:
+        raise ValueError(f"未知精排模式: {mode}")
 
-    expert_result = await tasks["expert"]
-    return {"expert_rank": expert_result}
+    state["_fine_rank_results"] = results
+    recorder.record(
+        "fine.output",
+        {"results": {role: list(rows) for role, rows in results.items()}, "duration_ms": round((time.perf_counter() - started) * 1000, 3)},
+    )
+    return results
+
+
+def _ensure_fine_rank_plan(state: CodingState) -> asyncio.Task:
+    task = state.get("_fine_rank_plan_task")
+    if task is None:
+        task = asyncio.create_task(_run_fine_rank_plan(state))
+        state["_fine_rank_plan_task"] = task
+    return task
+
+
+async def _fine_rank_step(state: CodingState, role: str) -> List[Dict[str, Any]]:
+    results = await _ensure_fine_rank_plan(state)
+    return results.get(role) or []
+
+
+async def expert_step(state: CodingState) -> Dict[str, Any]:
+    """固定 expert 槽位：初始化配置驱动的精排计划并返回 expert 结果。"""
+    return {"expert_rank": await _fine_rank_step(state, "expert")}
 
 
 async def clinician_step(state: CodingState) -> Dict[str, Any]:
-    """临床医生视角精排。取预创建的并行任务结果。"""
-    tasks = state.get("_fine_rank_tasks", {})
-    clinician_task = tasks.get("clinician")
-    if clinician_task is None:
-        # 回退：直接调用
-        items = await pipeline_llm.clinician_rank(
-            state["ehr_text"], state.get("candidates") or []
-        )
-    else:
-        items = await clinician_task
-    return {"clinician_rank": items}
+    """固定 clinician 槽位：返回计划缓存结果；禁用时为空列表。"""
+    return {"clinician_rank": await _fine_rank_step(state, "clinician")}
 
 
 async def outpatient_step(state: CodingState) -> Dict[str, Any]:
-    """门诊医生视角精排。取预创建的并行任务结果。"""
-    tasks = state.get("_fine_rank_tasks", {})
-    outpatient_task = tasks.get("outpatient")
-    if outpatient_task is None:
-        # 回退：直接调用
-        items = await pipeline_llm.outpatient_rank(
-            state["ehr_text"], state.get("candidates") or []
-        )
-    else:
-        items = await outpatient_task
-    return {"outpatient_rank": items}
+    """固定 outpatient 槽位：返回计划缓存结果；禁用/fast mode 时为空列表。"""
+    return {"outpatient_rank": await _fine_rank_step(state, "outpatient")}
 
 
 async def coordinator_step(state: CodingState, *, fast_mode: bool) -> Dict[str, Any]:
@@ -118,11 +170,20 @@ async def coordinator_step(state: CodingState, *, fast_mode: bool) -> Dict[str, 
     clinician = state.get("clinician_rank") or []
     outpatient = state.get("outpatient_rank") or []
 
+    started = time.perf_counter()
     res = await pipeline_llm.coordinator_codes(
         state["ehr_text"],
         expert_rank=expert,
         clinician_rank=clinician,
         outpatient_rank=outpatient,
+    )
+    get_recorder().record(
+        "coordinator.output",
+        {
+            "inputs": {"expert": list(expert), "clinician": list(clinician), "outpatient": list(outpatient)},
+            "codes": list(res.get("codes") or []),
+            "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+        },
     )
     return {
         "final_codes": res.get("codes") or [],

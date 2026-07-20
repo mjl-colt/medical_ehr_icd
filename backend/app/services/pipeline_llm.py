@@ -10,6 +10,8 @@ from app.services import medical_knowledge_retrieval
 from app.core import prompts
 from app.core.config import get_settings
 from app.services import icd_catalog, jsonutil, openai_client
+from app.services.ablation_metrics import get_recorder
+from app.services.rank_fusion import fuse_rankings
 
 
 def _with_system(user_content: str) -> List[Dict[str, str]]:
@@ -578,68 +580,45 @@ async def knowledge_cards_stream(ehr: str, entity_keys: list[str]):
 
 # ===== 粗排：分组LLM排序 =====
 
+def _coarse_rank_prompt(variant: str) -> str:
+    templates = {
+        "v1": prompts.COARSE_RANK_V1,
+        "v2_no_example": prompts.COARSE_RANK_V2_NO_EXAMPLE,
+        "v2_example": prompts.COARSE_RANK_V2_EXAMPLE,
+    }
+    try:
+        return templates[variant]
+    except KeyError as exc:
+        raise ValueError(f"未知粗排提示词版本: {variant}") from exc
+
+
 def _validate_coarse_items(
     items_llm: Any,
     candidates: List[Dict[str, Any]],
     top_k: int,
 ) -> List[Dict[str, Any]]:
-    """校验LLM粗排输出，过滤非法code，缺失时回退为原候选topK。
+    """校验LLM粗排输出，过滤非法code，并用原候选补足请求数量。"""
+    from app.services.icd_retrieval import validate_llm_rank_result
 
-    兼容 list 和 {"items": [...]} 两种格式。
-    """
-    if isinstance(items_llm, dict):
-        items_llm = items_llm.get("items") or items_llm.get("data") or []
-    if not isinstance(items_llm, list) or len(items_llm) == 0:
-        return candidates[:top_k]
-
-    valid_codes = {str(c.get("code", "")).strip() for c in candidates if c.get("code")}
-    if not valid_codes:
-        return candidates[:top_k]
-
-    code_map = {str(c.get("code", "")).strip(): c for c in candidates if c.get("code")}
-    seen: set[str] = set()
-    validated: list[dict[str, Any]] = []
-
-    for item in items_llm:
-        if not isinstance(item, dict):
-            continue
-        code = str(item.get("code", "")).strip()
-        if not code or code not in valid_codes or code in seen:
-            continue
-        seen.add(code)
-        ref = code_map[code]
-        try:
-            sc = float(item.get("score", 0.5))
-        except (TypeError, ValueError):
-            sc = 0.5
-        sc = max(0.0, min(1.0, sc))
-        validated.append({
-            "code": code,
-            "name": str(item.get("name") or ref.get("name") or code),
-            "score": sc,
-            "match_query": str(ref.get("match_query") or ref.get("entity") or ""),
-            "match_weight": float(ref.get("match_weight", 1.0)),
-            "match_reason": str(ref.get("match_reason") or ref.get("retrieval_source") or ""),
-        })
-
-    if not validated:
-        return candidates[:top_k]
-    return validated[:top_k]
+    return validate_llm_rank_result(items_llm, candidates, top_k=top_k)
 
 
 async def coarse_rank_group(
     ehr_excerpt: str,
     candidates: List[Dict[str, Any]],
     *,
+    top_k: int = 4,
     temperature: float = 0.15,
+    prompt_variant: str = "v2_example",
 ) -> List[Dict[str, Any]]:
     """对单组候选进行LLM排序，返回排序+校验后的结果。"""
-    if not candidates:
+    if not candidates or top_k <= 0:
         return []
 
-    prompt = prompts.COARSE_RANK_V1.format(
+    prompt = _coarse_rank_prompt(prompt_variant).format(
         ehr_excerpt=ehr_excerpt[:3000],
         candidates_json=json.dumps(candidates, ensure_ascii=False)[:8000],
+        top_k=min(int(top_k), len(candidates)),
     )
     messages = _with_system(prompt)
     raw = await openai_client.chat_completion_text(
@@ -653,9 +632,9 @@ async def coarse_rank_group(
         try:
             data = jsonutil.parse_json_block(raw)
         except (json.JSONDecodeError, ValueError):
-            return candidates[:4]
+            return candidates[:top_k]
 
-    return _validate_coarse_items(data, candidates, top_k=4)
+    return _validate_coarse_items(data, candidates, top_k=top_k)
 
 
 async def coarse_rank_batch(
@@ -664,11 +643,7 @@ async def coarse_rank_batch(
     *,
     temperature: float = 0.15,
 ) -> List[Dict[str, Any]]:
-    """动态分组 + 并行LLM粗排 + 合并各组topK结果。
-
-    候选数 ≤ COARSE_RANK_THRESHOLD 时跳过LLM粗排直接返回。
-    候选数 > 阈值时动态分组（组数×topK≈10），每组LLM并行排序。
-    """
+    """按配置动态分组，并行完成组内LLM粗排后合并。"""
     if not candidates:
         return []
 
@@ -676,34 +651,62 @@ async def coarse_rank_batch(
         group_candidates_for_coarse_rank,
         merge_group_results,
     )
-    from app.core.config import get_settings
 
     s = get_settings()
-    max_group_size = int(getattr(s, "coarse_rank_group_size", 10))
     result = group_candidates_for_coarse_rank(
         candidates,
-        max_group_size=max_group_size,
+        threshold=int(getattr(s, "coarse_rank_threshold", 10)),
+        target_total=int(getattr(s, "coarse_rank_target_total", 10)),
+        min_per_group=int(getattr(s, "coarse_rank_min_per_group", 3)),
+        max_group_size=int(getattr(s, "coarse_rank_group_size", 10)),
+        selection_mode=str(getattr(s, "coarse_rank_selection_mode", "target")),
+        fixed_top_k=int(getattr(s, "coarse_rank_top_k", 4)),
+        strategy=str(getattr(s, "coarse_rank_grouping_strategy", "random")),
+        seed=int(getattr(s, "coarse_rank_random_seed", 0)),
     )
 
     if result is None:
-        # 候选数不足阈值，跳过粗排
         return candidates
 
     groups, top_k_per_group = result
+    prompt_variant = str(getattr(s, "coarse_rank_prompt_variant", "v2_example"))
+    recorder = get_recorder()
+    recorder.record(
+        "coarse.groups",
+        {
+            "groups": [list(group) for group in groups],
+            "top_k_per_group": top_k_per_group,
+            "prompt_variant": prompt_variant,
+        },
+    )
+    started = time.perf_counter()
 
     async def _rank_one(ehr: str, group: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         try:
-            return await coarse_rank_group(ehr, group, temperature=temperature)
+            return await coarse_rank_group(
+                ehr,
+                group,
+                top_k=top_k_per_group,
+                temperature=temperature,
+                prompt_variant=prompt_variant,
+            )
         except Exception:
             return group[:top_k_per_group]
 
-    tasks = [_rank_one(ehr_text, g) for g in groups]
-    all_results = await asyncio.gather(*tasks)
-
-    return merge_group_results(
+    all_results = await asyncio.gather(*[_rank_one(ehr_text, group) for group in groups])
+    merged = merge_group_results(
         list(all_results),
         top_k_per_group=top_k_per_group,
     )
+    recorder.record(
+        "coarse.output",
+        {
+            "group_results": list(all_results),
+            "candidates": list(merged),
+            "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+        },
+    )
+    return merged
 
 
 async def expert_rank(ehr: str, candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -763,25 +766,56 @@ async def coordinator_codes(
     clinician_rank: List[Dict[str, Any]],
     outpatient_rank: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """编码协调员：综合三个视角的排序结果，选定最终ICD编码。"""
-    # 合并三视角结果作为候选池
+    """按配置使用 LLM 或确定性算法综合多视角排序。"""
+    s = get_settings()
+    strategy = str(getattr(s, "coordinator_strategy", "llm"))
+    min_codes = int(getattr(s, "final_code_min", 2))
+    max_codes = int(getattr(s, "final_code_max", 5))
+    rankings = {
+        "expert": expert_rank,
+        "clinician": clinician_rank,
+        "outpatient": outpatient_rank,
+    }
+
     pool: dict[str, dict[str, Any]] = {}
-    for ranked_list in (expert_rank, clinician_rank, outpatient_rank):
+    original_order: list[str] = []
+    for ranked_list in rankings.values():
         for x in ranked_list:
             code = str(x.get("code", "")).strip()
             if not code:
                 continue
+            if code not in original_order:
+                original_order.append(code)
             cur = pool.get(code)
             cur_score = float(cur.get("score", -1.0)) if cur else -1.0
-            new_score = float(x.get("score", 0.0))
+            try:
+                new_score = float(x.get("score", 0.0))
+            except (TypeError, ValueError):
+                new_score = 0.0
             if cur is None or new_score > cur_score:
-                pool[code] = {**x}
+                pool[code] = {**x, "score": new_score}
 
-    pool_list = list(pool.values())
-    pool_list.sort(key=lambda x: -float(x.get("score", 0.0)))
-
+    pool_list = sorted(pool.values(), key=lambda x: -float(x.get("score", 0.0)))
     if not pool_list:
         return {"codes": []}
+
+    valid_csv = icd_catalog.all_valid_codes()
+    allowed_pool = set(pool) & valid_csv
+    if not allowed_pool:
+        return {"codes": []}
+
+    if strategy != "llm":
+        return {
+            "codes": fuse_rankings(
+                rankings,
+                strategy=strategy,
+                allowed_codes=allowed_pool,
+                min_codes=min_codes,
+                max_codes=max_codes,
+                rrf_k=int(getattr(s, "coordinator_rrf_k", 60)),
+                original_order=original_order,
+            ),
+        }
 
     tpl = prompts.COORDINATOR_CODES_V2 if _use_prompt_v2() else prompts.COORDINATOR_CODES_V1
     prompt = tpl.format(
@@ -793,22 +827,21 @@ async def coordinator_codes(
     )
     prompt = prompt + _rank_context_suffix()
     data = await llm_json_from_user_prompt(prompt, temperature=0.1)
-
     pool_by_code = {str(x.get("code", "")).strip(): x for x in pool_list if x.get("code")}
-    allowed_pool = set(pool_by_code.keys())
-    valid_csv = icd_catalog.all_valid_codes()
 
     def _fallback_slice() -> List[Dict[str, Any]]:
         fb: List[Dict[str, Any]] = []
-        for x in pool_list[:3]:
+        for x in pool_list:
+            if len(fb) >= max_codes:
+                break
             code = str(x.get("code", "")).strip()
-            if not code or code not in valid_csv:
+            if not code or code not in allowed_pool:
                 continue
             fb.append(
                 {
                     "code": code,
                     "name": str(x.get("name", "") or code),
-                    "confidence": float(x.get("score", 0.55)),
+                    "confidence": max(0.0, min(1.0, float(x.get("score", 0.55)))),
                     "reason": str(x.get("match_reason", "检索候选回退"))[:200],
                 },
             )
@@ -816,28 +849,38 @@ async def coordinator_codes(
 
     if isinstance(data, dict) and isinstance(data.get("codes"), list):
         filtered: List[Dict[str, Any]] = []
+        seen: set[str] = set()
         for c in data["codes"]:
             if not isinstance(c, dict):
                 continue
             code = str(c.get("code", "")).strip()
-            if code not in allowed_pool or code not in valid_csv:
+            if code not in allowed_pool or code in seen:
                 continue
+            seen.add(code)
             prow = pool_by_code[code]
             try:
                 conf = float(c.get("confidence", 0.6))
             except (TypeError, ValueError):
                 conf = 0.6
-            conf = max(0.0, min(1.0, conf))
             filtered.append(
                 {
                     "code": code,
                     "name": str(prow.get("name") or c.get("name") or code),
-                    "confidence": conf,
+                    "confidence": max(0.0, min(1.0, conf)),
                     "reason": str(c.get("reason") or "模型输出").strip() or "模型输出",
                 },
             )
+            if len(filtered) >= max_codes:
+                break
         if filtered:
-            return {"codes": filtered[:6]}
+            if len(filtered) < min_codes:
+                for fallback in _fallback_slice():
+                    if fallback["code"] not in seen:
+                        filtered.append(fallback)
+                        seen.add(fallback["code"])
+                    if len(filtered) >= min(min_codes, max_codes):
+                        break
+            return {"codes": filtered[:max_codes]}
     return {"codes": _fallback_slice()}
 
 
