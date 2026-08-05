@@ -30,6 +30,7 @@ conda activate yiliao
 - `NRE.py`：NER 模型加载、分段推理、实体过滤
 - `rr_segmentation.py`：疾病 RR 细分
 - `nre_config.json`：运行时配置
+- `ner_mapping.json`：NER 错别字与英文缩写直接映射；修改后下次请求生效
 - `convert_imcs_data.py`：将项目根目录的 `IMCS-V2_train.json` 转成前端可手动选择的批量输入 JSON
 
 ## IMCS-V2 批量输入转换
@@ -183,3 +184,20 @@ ss -lntp | grep 8001
 - `enable_rr=false`：只输出 `NER` 结果，不调用 `RR`
 - `enable_rr=true`：对疾病实体继续执行 `RR`
 - 修改配置后，新请求会直接生效
+
+### NER 映射
+
+`ner_mapping.json` 通过 `_comment` 说明字段含义，规则放在 `mappings` 数组中。命中后会直接将实体文本替换为 `to`；设置
+`add_if_missing=true` 的规则会在模型未抽到该原文时补出一个实体。
+
+```json
+{
+  "_comment": "from 是原词，to 是修正后下传的实体词。",
+  "mappings": [
+    {"from": "喷门", "to": "贲门"},
+    {"from": "HPV", "to": "人乳头瘤病毒感染", "type": "dis", "ignore_case": true, "add_if_missing": true}
+  ]
+}
+```
+
+`type` 使用 `dis`、`sym`、`dru`、`pro` 等 NER 类型短码。`ignore_case` 适用于英文缩写。

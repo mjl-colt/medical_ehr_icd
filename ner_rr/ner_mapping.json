@@ -1,0 +1,61 @@
+{
+  "_comment": "NER 实体直接映射配置：from 是原文错词/缩写，to 是向下游传递的修正词。type 可选；ignore_case=true 用于英文大小写无关匹配；add_if_missing=true 表示模型漏抽时按原文位置补一个实体。",
+  "mappings": [
+    {
+      "from": "喷门",
+      "to": "贲门"
+    },
+    {
+      "from": "肠道叠",
+      "to": "肠套叠",
+      "type": "dis",
+      "add_if_missing": true
+    },
+    {
+      "from": "左动症",
+      "to": "抽动障碍",
+      "type": "dis",
+      "add_if_missing": true
+    },
+    {
+      "from": "觖钙",
+      "to": "低钙",
+      "type": "sym",
+      "add_if_missing": true
+    },
+    {
+      "from": "确钾",
+      "to": "低钾",
+      "type": "sym",
+      "add_if_missing": true
+    },
+    {
+      "from": "HPV16",
+      "to": "人乳头瘤病毒感染",
+      "type": "dis",
+      "ignore_case": true,
+      "add_if_missing": true
+    },
+    {
+      "from": "HPV",
+      "to": "人乳头瘤病毒感染",
+      "type": "dis",
+      "ignore_case": true,
+      "add_if_missing": true
+    },
+    {
+      "from": "CML",
+      "to": "慢性髓系白血病",
+      "type": "dis",
+      "ignore_case": true,
+      "add_if_missing": true
+    },
+    {
+      "from": "PPH",
+      "to": "产后大出血",
+      "type": "dis",
+      "ignore_case": true,
+      "add_if_missing": true
+    }
+  ]
+}

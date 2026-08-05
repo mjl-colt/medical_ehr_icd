@@ -43,10 +43,11 @@ def _source_multiplier(source: str | None, section: str | None, etype: str | Non
         base = max(base, 2.0)
     if sec == "chief":
         base = max(base, 1.75)
-    if etype == "disease":
-        base *= 1.12
-    elif etype == "symptom":
-        base *= 1.05
+    # 本地 NER 使用短码 dis/sym；疾病是 ICD-10 召回的主输入，症状只作补充。
+    if etype in {"dis", "disease"}:
+        base *= 1.35
+    elif etype in {"sym", "symptom"}:
+        base *= 1.0
     return base
 
 

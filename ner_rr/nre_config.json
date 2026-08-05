@@ -1,7 +1,7 @@
 {
   "enable_rr": false,
   "rr_types": ["dis", "sym", "dru", "pro"],
-  "output_types": ["dis", "sym", "dru", "pro"],
+  "output_types": ["dis", "sym"],
   "type_reference": {
     "bod": "body",
     "dep": "department",

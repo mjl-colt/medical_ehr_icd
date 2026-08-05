@@ -11,39 +11,6 @@ import httpx
 from app.core.config import get_settings
 
 _NER_RR_DIR = Path(__file__).resolve().parents[3] / "ner_rr"
-_NEGATION_CUES: tuple[str, ...] = (
-    "未见明显",
-    "未见",
-    "未诉",
-    "否认",
-    "不伴有",
-    "不伴",
-    "无明显",
-    "没有",
-    "无",
-    "未",
-)
-_NON_NEGATED_PREFIXES: tuple[str, ...] = (
-    "无创",
-    "无菌",
-    "无痛",
-    "无症状",
-    "无力",
-    "无尿",
-    "无汗",
-    "未分化",
-)
-_NEGATION_BOUNDARIES = set("，,。！？；;.!?\n\r")
-_NEGATION_SCOPE_BREAK_WORDS: tuple[str, ...] = (
-    "诱因",
-    "原因",
-    "出现",
-    "发生",
-    "加重",
-    "缓解",
-    "诊断",
-    "考虑",
-)
 
 # ???? ? ????????????? UI ???
 ENTITY_TYPE_LABELS: dict[str, str] = {
@@ -73,95 +40,6 @@ def _ensure_ner_rr_path() -> None:
     if root not in sys.path:
         sys.path.insert(0, root)
 
-
-
-def _coerce_int(value: Any) -> int | None:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _is_negated_raw(raw: str) -> bool:
-    text = raw.strip()
-    if not text or text.startswith(_NON_NEGATED_PREFIXES):
-        return False
-    return any(text.startswith(cue) and len(text) > len(cue) for cue in _NEGATION_CUES)
-
-
-def _last_negation_boundary(text: str, start: int) -> int:
-    pos = start - 1
-    while pos >= 0:
-        if text[pos] in _NEGATION_BOUNDARIES:
-            return pos + 1
-        pos -= 1
-    return 0
-
-
-def _cue_applies_to_entity(prefix: str) -> bool:
-    compact = prefix.strip()
-    if not compact:
-        return False
-
-    best: tuple[int, str] | None = None
-    for cue in _NEGATION_CUES:
-        idx = compact.rfind(cue)
-        if idx < 0:
-            continue
-        if best is None or idx > best[0] or (idx == best[0] and len(cue) > len(best[1])):
-            best = (idx, cue)
-    if best is None:
-        return False
-
-    idx, cue = best
-    after_cue = compact[idx + len(cue) :].strip(" \t、，,")
-    if any(word in after_cue for word in _NEGATION_SCOPE_BREAK_WORDS):
-        return False
-    return len(after_cue) <= 8
-
-
-def _is_negated_by_context(text: str, item: dict[str, Any]) -> bool:
-    start = _coerce_int(item.get("start"))
-    end = _coerce_int(item.get("end"))
-    if start is None or end is None or start < 0 or end <= start or end > len(text):
-        return False
-
-    clause_start = _last_negation_boundary(text, start)
-    prefix = text[clause_start:start]
-    return _cue_applies_to_entity(prefix)
-
-
-def _drop_negated_items(text: str, rows: Any) -> list[dict[str, Any]]:
-    if not isinstance(rows, list):
-        return []
-
-    kept: list[dict[str, Any]] = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        raw = str(row.get("raw") or row.get("span") or "").strip()
-        if _is_negated_raw(raw) or _is_negated_by_context(text, row):
-            continue
-        kept.append(row)
-    return kept
-
-
-def drop_negated_entities(extract_result: dict[str, Any]) -> dict[str, Any]:
-    """Filter negated NER mentions returned by ner_rr before downstream RAG."""
-    text = str(extract_result.get("text") or "")
-    if not text:
-        return extract_result
-
-    result = dict(extract_result)
-    if "ner_items" in result:
-        result["ner_items"] = _drop_negated_items(text, result.get("ner_items"))
-        result["entity_count"] = len(result["ner_items"])
-    if "rr_items" in result:
-        result["rr_items"] = _drop_negated_items(text, result.get("rr_items"))
-        result["rr_count"] = len(result["rr_items"])
-        if "dis_count" in result:
-            result["dis_count"] = len(result["rr_items"])
-    return result
 
 def split_normalized_segments(normalized_result: str, rr_list: List[Any]) -> List[str]:
     """? RR ??? ## ??? normalized_result ??????"""
@@ -288,7 +166,7 @@ async def extract_with_ner_rr(ehr: str) -> Tuple[List[Dict[str, Any]], List[Dict
     settings = get_settings()
     api_url = settings.ner_rr_api_url.strip()
     if api_url:
-        result = drop_negated_entities(await _extract_with_remote_api(ehr, api_url))
+        result = await _extract_with_remote_api(ehr, api_url)
         display, pipeline = rr_result_to_entities(result)
         return display, pipeline, result
 
@@ -298,6 +176,6 @@ async def extract_with_ner_rr(ehr: str) -> Tuple[List[Dict[str, Any]], List[Dict
 
         return extract_medical_entities(ehr)
 
-    result = drop_negated_entities(await asyncio.to_thread(_run))
+    result = await asyncio.to_thread(_run)
     display, pipeline = rr_result_to_entities(result)
     return display, pipeline, result

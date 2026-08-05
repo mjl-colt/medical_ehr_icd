@@ -45,15 +45,6 @@ def _format_output_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return cleaned
 
 
-def _is_negated_entity(row: dict[str, Any]) -> bool:
-    raw = str(row.get("raw") or row.get("span") or "").strip()
-    return raw.startswith(("无", "未", "否认", "未见", "未诉"))
-
-
-def _drop_negated_entities(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [row for row in rows if not (isinstance(row, dict) and _is_negated_entity(row))]
-
-
 def extract_medical_entities(text: str) -> dict[str, Any]:
     clean_text = (text or "").strip()
     if not clean_text:
@@ -61,7 +52,8 @@ def extract_medical_entities(text: str) -> dict[str, Any]:
 
     config = load_runtime_config()
     enable_rr = bool(config.get("enable_rr", True))
-    ner_items = _drop_negated_entities(extract_entities(clean_text))
+    # 否定实体已由 NRE.extract_entities() 依据原文和偏移统一过滤。
+    ner_items = extract_entities(clean_text)
 
     rr_items: list[dict[str, Any]] = []
     rr_types = config.get("rr_types") or ["dis", "sym", "dru", "pro"]

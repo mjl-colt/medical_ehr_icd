@@ -3,6 +3,7 @@ import io
 import json
 import logging
 import os
+import re
 import warnings
 from numbers import Integral
 from typing import Any
@@ -17,6 +18,45 @@ MAX_SEGMENT_CHARS = 240
 _STRONG_BREAK_CHARS = set("。！？；;.!?\n")
 _WEAK_BREAK_CHARS = set("，、, ")
 _CONFIG_PATH = os.path.join(_PROJECT_DIR, "nre_config.json")
+_MAPPING_PATH = os.path.join(_PROJECT_DIR, "ner_mapping.json")
+_NEGATION_CUES: tuple[str, ...] = (
+    "未见明显",
+    "无明显",
+    "不伴有",
+    "不伴",
+    "未见",
+    "未诉",
+    "否认",
+    "没有",
+    "无",
+    "未",
+    "不",
+)
+_NON_NEGATED_PREFIXES: tuple[str, ...] = (
+    "无创",
+    "无菌",
+    "无痛",
+    "无症状",
+    "无力",
+    "无尿",
+    "无汗",
+    "未分化",
+)
+_NEGATION_BOUNDARIES = set("，,。！？；;.!?\n\r")
+_NEGATION_SCOPE_BREAK_WORDS: tuple[str, ...] = (
+    "诱因",
+    "原因",
+    "出现",
+    "发生",
+    "加重",
+    "缓解",
+    "诊断",
+    "考虑",
+    "但",
+    "但是",
+    "却",
+    "而",
+)
 
 _ner_pipeline = None
 
@@ -104,6 +144,39 @@ def load_runtime_config() -> dict[str, Any]:
         "enable_rr": bool(enable_rr),
         "rr_types": normalized_rr_types,
     }
+
+
+def load_entity_mappings() -> list[dict[str, Any]]:
+    """读取 NER 纠错/缩写映射；缺失时视为未配置。"""
+    if not os.path.isfile(_MAPPING_PATH):
+        return []
+    with open(_MAPPING_PATH, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+    if isinstance(raw, dict):
+        raw = raw.get("mappings")
+    if not isinstance(raw, list):
+        raise ValueError("ner_mapping.json 顶层必须是映射规则数组，或包含 mappings 数组的对象")
+
+    mappings: list[dict[str, Any]] = []
+    for index, row in enumerate(raw, start=1):
+        if not isinstance(row, dict):
+            raise ValueError(f"ner_mapping.json 第 {index} 条必须是对象")
+        source = str(row.get("from") or "").strip()
+        target = str(row.get("to") or "").strip()
+        if not source or not target:
+            raise ValueError(f"ner_mapping.json 第 {index} 条需要非空 from 和 to")
+        entity_type = str(row.get("type") or "").strip().lower()
+        mappings.append(
+            {
+                "from": source,
+                "to": target,
+                "type": entity_type,
+                "ignore_case": bool(row.get("ignore_case", False)),
+                "add_if_missing": bool(row.get("add_if_missing", False)),
+            }
+        )
+    # 例如 HPV16 必须先于 HPV 匹配，避免短词先替换。
+    return sorted(mappings, key=lambda row: len(row["from"]), reverse=True)
 
 
 def _collapse_spaces_with_mapping(text: str) -> tuple[str, list[int]]:
@@ -274,9 +347,142 @@ def _filter_entities_by_config(
     ]
 
 
+def _coerce_int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_negated_raw(raw: str) -> bool:
+    text = raw.strip()
+    if not text or text.startswith(_NON_NEGATED_PREFIXES):
+        return False
+    return any(text.startswith(cue) and len(text) > len(cue) for cue in _NEGATION_CUES if cue != "不")
+
+
+def _last_negation_boundary(text: str, start: int) -> int:
+    pos = start - 1
+    while pos >= 0:
+        if text[pos] in _NEGATION_BOUNDARIES:
+            return pos + 1
+        pos -= 1
+    return 0
+
+
+def _cue_applies_to_entity(prefix: str) -> bool:
+    compact = prefix.strip()
+    if not compact:
+        return False
+
+    best: tuple[int, str] | None = None
+    for cue in _NEGATION_CUES:
+        idx = compact.rfind(cue)
+        if idx < 0:
+            continue
+        if best is None or idx > best[0] or (idx == best[0] and len(cue) > len(best[1])):
+            best = (idx, cue)
+    if best is None:
+        return False
+
+    idx, cue = best
+    after_cue = compact[idx + len(cue) :].strip(" \t、，,")
+    if any(word in after_cue for word in _NEGATION_SCOPE_BREAK_WORDS):
+        return False
+    # 通用“不”仅支持“不头痛”这类紧贴实体的写法，避免误伤“不规则心律”。
+    if cue == "不":
+        return not after_cue
+    return len(after_cue) <= 8
+
+
+def _is_negated_by_context(text: str, item: dict[str, Any]) -> bool:
+    start = _coerce_int(item.get("start"))
+    end = _coerce_int(item.get("end"))
+    if start is None or end is None or start < 0 or end <= start or end > len(text):
+        return False
+    clause_start = _last_negation_boundary(text, start)
+    return _cue_applies_to_entity(text[clause_start:start])
+
+
+def filter_negated_entities(text: str, entities: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """根据原文和实体位置删除否定范围内的实体，供所有 NER 调用路径共用。"""
+    kept: list[dict[str, Any]] = []
+    for item in entities:
+        raw = str(item.get("span") or item.get("raw") or "").strip()
+        if _is_negated_raw(raw) or _is_negated_by_context(text, item):
+            continue
+        kept.append(item)
+    return kept
+
+
+def _replace_mapped_text(text: str, mapping: dict[str, Any]) -> tuple[str, bool]:
+    source = str(mapping["from"])
+    target = str(mapping["to"])
+    if mapping.get("ignore_case"):
+        replaced, count = re.subn(re.escape(source), target, text, flags=re.IGNORECASE)
+        return replaced, count > 0
+    if source not in text:
+        return text, False
+    return text.replace(source, target), True
+
+
+def _apply_entity_mappings(
+    entities: list[dict[str, Any]],
+    original_text: str,
+    mappings: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """直接替换已抽实体，并为模型漏抽的高置信规则补充一个实体。"""
+    if not mappings:
+        return entities
+
+    mapped: list[dict[str, Any]] = []
+    for item in entities:
+        row = dict(item)
+        span = str(row.get("span") or "").strip()
+        if not span:
+            continue
+        for rule in mappings:
+            span, matched = _replace_mapped_text(span, rule)
+            if matched and rule.get("type"):
+                row["type"] = rule["type"]
+        row["span"] = span
+        mapped.append(row)
+
+    def _covered(start: int, end: int) -> bool:
+        for item in mapped:
+            item_start = item.get("start")
+            item_end = item.get("end")
+            if isinstance(item_start, Integral) and isinstance(item_end, Integral):
+                if int(item_start) <= start and end <= int(item_end):
+                    return True
+        return False
+
+    for rule in mappings:
+        if not rule.get("add_if_missing") or not rule.get("type"):
+            continue
+        flags = re.IGNORECASE if rule.get("ignore_case") else 0
+        for match in re.finditer(re.escape(rule["from"]), original_text, flags):
+            start, end = match.span()
+            # 模型已识别到覆盖该原文位置的实体时，只保留已映射后的那一个。
+            if _covered(start, end):
+                continue
+            mapped.append(
+                {
+                    "span": rule["to"],
+                    "start": start,
+                    "end": end,
+                    "type": rule["type"],
+                    "prob": 1.0,
+                }
+            )
+
+    return _deduplicate_entities(mapped)
+
+
 def extract_entities(text: str) -> list[dict[str, Any]]:
     ner = get_ner_pipeline()
     config = load_runtime_config()
+    mappings = load_entity_mappings()
     all_entities: list[dict[str, Any]] = []
 
     for segment in _split_text_for_ner(text):
@@ -295,4 +501,6 @@ def extract_entities(text: str) -> list[dict[str, Any]]:
         )
 
     deduplicated = _deduplicate_entities(all_entities)
+    deduplicated = _apply_entity_mappings(deduplicated, text, mappings)
+    deduplicated = filter_negated_entities(text, deduplicated)
     return _filter_entities_by_config(deduplicated, config)
