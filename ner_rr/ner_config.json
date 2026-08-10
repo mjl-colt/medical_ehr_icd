@@ -1,5 +1,6 @@
 {
   "enable_rr": false,
+  "enable_llm_standardization": false,
   "rr_types": ["dis", "sym", "dru", "pro"],
   "output_types": ["dis", "sym"],
   "type_reference": {

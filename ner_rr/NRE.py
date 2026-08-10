@@ -17,7 +17,7 @@ MODEL_ROOT_DIR = "model"
 MAX_SEGMENT_CHARS = 240
 _STRONG_BREAK_CHARS = set("。！？；;.!?\n")
 _WEAK_BREAK_CHARS = set("，、, ")
-_CONFIG_PATH = os.path.join(_PROJECT_DIR, "nre_config.json")
+_CONFIG_PATH = os.path.join(_PROJECT_DIR, "ner_config.json")
 _MAPPING_PATH = os.path.join(_PROJECT_DIR, "ner_mapping.json")
 _NEGATION_CUES: tuple[str, ...] = (
     "未见明显",
@@ -113,6 +113,7 @@ def load_runtime_config() -> dict[str, Any]:
     default_config: dict[str, Any] = {
         "output_types": [],
         "enable_rr": True,
+        "enable_llm_standardization": False,
         "rr_types": ["dis", "sym", "dru", "pro"],
     }
     if not os.path.isfile(_CONFIG_PATH):
@@ -139,9 +140,11 @@ def load_runtime_config() -> dict[str, Any]:
         normalized_rr_types = ["dis", "sym", "dru", "pro"]
 
     enable_rr = raw.get("enable_rr", True)
+    enable_llm_standardization = raw.get("enable_llm_standardization", False)
     return {
         "output_types": normalized_types,
         "enable_rr": bool(enable_rr),
+        "enable_llm_standardization": bool(enable_llm_standardization),
         "rr_types": normalized_rr_types,
     }
 
@@ -404,14 +407,30 @@ def _is_negated_by_context(text: str, item: dict[str, Any]) -> bool:
     return _cue_applies_to_entity(text[clause_start:start])
 
 
-def filter_negated_entities(text: str, entities: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """根据原文和实体位置删除否定范围内的实体，供所有 NER 调用路径共用。"""
+def filter_negated_entities_with_details(
+    text: str, entities: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """删除否定实体，并返回供 Trace 使用的简要明细。"""
     kept: list[dict[str, Any]] = []
+    negated: list[dict[str, str]] = []
     for item in entities:
         raw = str(item.get("span") or item.get("raw") or "").strip()
         if _is_negated_raw(raw) or _is_negated_by_context(text, item):
+            start = _coerce_int(item.get("start"))
+            end = _coerce_int(item.get("end"))
+            if start is not None and end is not None and 0 <= start < end <= len(text):
+                context = text[_last_negation_boundary(text, start):end].strip()
+            else:
+                context = raw
+            negated.append({"raw": raw, "context": context})
             continue
         kept.append(item)
+    return kept, negated
+
+
+def filter_negated_entities(text: str, entities: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """根据原文和实体位置删除否定范围内的实体，供所有 NER 调用路径共用。"""
+    kept, _ = filter_negated_entities_with_details(text, entities)
     return kept
 
 
@@ -479,7 +498,7 @@ def _apply_entity_mappings(
     return _deduplicate_entities(mapped)
 
 
-def extract_entities(text: str) -> list[dict[str, Any]]:
+def extract_entities_with_negated(text: str) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     ner = get_ner_pipeline()
     config = load_runtime_config()
     mappings = load_entity_mappings()
@@ -502,5 +521,10 @@ def extract_entities(text: str) -> list[dict[str, Any]]:
 
     deduplicated = _deduplicate_entities(all_entities)
     deduplicated = _apply_entity_mappings(deduplicated, text, mappings)
-    deduplicated = filter_negated_entities(text, deduplicated)
-    return _filter_entities_by_config(deduplicated, config)
+    deduplicated, negated = filter_negated_entities_with_details(text, deduplicated)
+    return _filter_entities_by_config(deduplicated, config), negated
+
+
+def extract_entities(text: str) -> list[dict[str, Any]]:
+    entities, _ = extract_entities_with_negated(text)
+    return entities

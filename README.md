@@ -33,7 +33,7 @@ medical_ehr_icd/
 ├── ner_rr/                 # api_nre_dis_rr：NER + RR
 │   ├── NRE.py
 │   ├── rr_segmentation.py
-│   ├── nre_config.json
+│   ├── ner_config.json
 │   ├── test.py             # extract_medical_entities()
 │   └── model/              # ModelScope NER 模型
 ├── backend/                # FastAPI + ICD 编码服务
@@ -188,7 +188,7 @@ curl -N -X POST "http://127.0.0.1:8000/api/chat/stream" \
 
 ## 配置说明
 
-### `ner_rr/nre_config.json`
+### `ner_rr/ner_config.json`
 
 ```json
 {

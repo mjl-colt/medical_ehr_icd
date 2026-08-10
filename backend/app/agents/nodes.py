@@ -16,6 +16,7 @@ class CodingState(TypedDict, total=False):
     entity_display: List[Dict[str, Any]]
     ner_rr_result: Dict[str, Any]
     normalized: List[Dict[str, Any]]
+    standardize_enabled: bool
     knowledge_cards: Dict[str, str]
     candidates: List[Dict[str, Any]]
     expert_rank: List[Dict[str, Any]]
@@ -38,8 +39,14 @@ async def ner_step(state: CodingState) -> Dict[str, Any]:
 
 
 async def standardize_step(state: CodingState) -> Dict[str, Any]:
-    normalized = await pipeline_llm.standardize_entities(state.get("entities") or [])
-    return {"normalized": normalized}
+    from app.services.ner_rr_bridge import is_llm_standardization_enabled
+
+    enabled = is_llm_standardization_enabled()
+    normalized = await pipeline_llm.standardize_entities(
+        state.get("entities") or [],
+        enable_llm=enabled,
+    )
+    return {"normalized": normalized, "standardize_enabled": enabled}
 
 
 # async def kcr_step(state: CodingState) -> Dict[str, Any]:

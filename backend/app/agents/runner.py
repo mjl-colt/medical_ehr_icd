@@ -8,7 +8,8 @@ from typing import Any, AsyncGenerator, Callable, Dict, List, Tuple
 from app.agents import nodes
 from app.core.config import get_settings
 from app.core.logger import get_logger
-from app.services import pipeline_llm
+from app.services import icd_retrieval, pipeline_llm
+from app.services.pipeline_trace import PipelineTrace
 
 logger = get_logger("runner")
 
@@ -56,9 +57,85 @@ def _normalize_final_codes(raw: List[Dict[str, Any]], fallback_pool: List[Dict[s
     return out
 
 
+def _trace_entities(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Trace 仅保留便于人工查看的实体字段，不暴露内部 source 等实现字段。"""
+    rows: List[Dict[str, Any]] = []
+    for item in items:
+        row: Dict[str, Any] = {}
+        for key in ("raw", "normalized", "type", "start", "end"):
+            if key in item and item.get(key) is not None:
+                row[key] = item[key]
+        if row:
+            rows.append(row)
+    return rows
+
+
+def _trace_stage_payload(key: str, state: nodes.CodingState) -> Dict[str, Any]:
+    if key == "ner":
+        raw_result = state.get("ner_rr_result") or {}
+        negated = raw_result.get("negated_entities") or []
+        return {
+            "entities": _trace_entities(state.get("entities") or []),
+            "negated_entities": [
+                {"raw": str(item.get("raw") or ""), "context": str(item.get("context") or "")}
+                for item in negated
+                if isinstance(item, dict)
+            ],
+        }
+    if key == "standardize":
+        enabled = bool(state.get("standardize_enabled", False))
+        if not enabled:
+            return {"enabled": False}
+        return {
+            "enabled": True,
+            "input_entities": _trace_entities(state.get("entities") or []),
+            "output_entities": _trace_entities(state.get("normalized") or []),
+        }
+    if key == "kcr":
+        cards = dict(state.get("knowledge_cards") or {})
+        entity_keys = list(
+            dict.fromkeys(
+                str(item.get("normalized") or item.get("raw") or "").strip()
+                for item in state.get("normalized") or []
+                if str(item.get("normalized") or item.get("raw") or "").strip()
+            )
+        )
+        return {
+            "entity_keys": entity_keys,
+            "ehr_context_chars": min(len(state.get("ehr_text") or ""), 1200),
+            "cards": cards,
+        }
+    if key == "retrieve":
+        queries = icd_retrieval.build_weighted_queries(
+            state,
+            max_queries=int(get_settings().icd_csv_query_limit),
+        )
+        return {
+            "csv_queries": [{"text": text, "weight": round(weight, 2)} for text, weight in queries],
+            "candidates": list(state.get("candidates") or []),
+        }
+    return {}
+
+
+def _trace_ranking_payload(
+    state: nodes.CodingState, result: List[Dict[str, Any]]
+) -> Dict[str, Any]:
+    rankings: Dict[str, List[Dict[str, Any]]] = {}
+    for role in ("expert", "clinician", "outpatient"):
+        key = f"{role}_rank"
+        if key in state:
+            rankings[role] = list(state.get(key) or [])
+    return {
+        "rankings": rankings,
+        "result": list(result),
+    }
+
+
 async def run_icd_pipeline(ehr_text: str) -> AsyncGenerator[Dict[str, Any], None]:
     settings = get_settings()
     state: nodes.CodingState = {"ehr_text": ehr_text}
+    trace = PipelineTrace(ehr=ehr_text)
+    ranking_duration = 0.0
 
     for key, sse_node, fn in STEP_SPECS:
         if key == "outpatient" and settings.fast_mode:
@@ -85,8 +162,11 @@ async def run_icd_pipeline(ehr_text: str) -> AsyncGenerator[Dict[str, Any], None
                 ordered_cards = {k: cards[k] for k in unique if k in cards}
                 delta = {"knowledge_cards": ordered_cards}
             except asyncio.CancelledError:
+                trace.write()
                 raise
             except Exception as exc:  # noqa: BLE001
+                trace.record_error(key, exc, time.perf_counter() - step_t0)
+                trace.write()
                 logger.exception("pipeline step failed: %s", key)
                 yield {
                     "event": "error",
@@ -106,6 +186,7 @@ async def run_icd_pipeline(ehr_text: str) -> AsyncGenerator[Dict[str, Any], None
                 step_elapsed,
             )
             state.update(delta)
+            trace.record(key, _trace_stage_payload(key, state), step_elapsed)
             yield {"event": "step", "data": json.dumps({"node": sse_node, "status": "done"}, ensure_ascii=False)}
             await asyncio.sleep(0.05)
             continue
@@ -115,8 +196,11 @@ async def run_icd_pipeline(ehr_text: str) -> AsyncGenerator[Dict[str, Any], None
             else:
                 delta = await fn(state)
         except asyncio.CancelledError:
+            trace.write()
             raise
         except Exception as exc:  # noqa: BLE001
+            trace.record_error(key, exc, time.perf_counter() - step_t0)
+            trace.write()
             logger.exception("pipeline step failed: %s", key)
             yield {
                 "event": "error",
@@ -137,6 +221,12 @@ async def run_icd_pipeline(ehr_text: str) -> AsyncGenerator[Dict[str, Any], None
         )
 
         state.update(delta)
+        if key in {"expert", "clinician", "outpatient"}:
+            ranking_duration += step_elapsed
+        elif key == "coordinator":
+            ranking_duration += step_elapsed
+        else:
+            trace.record(key, _trace_stage_payload(key, state), step_elapsed)
 
         if key == "ner":
             items = state.get("entity_display") or state.get("entities") or []
@@ -184,6 +274,7 @@ async def run_icd_pipeline(ehr_text: str) -> AsyncGenerator[Dict[str, Any], None
             )
             codes_raw = list(state.get("final_codes") or [])
             final_list = _normalize_final_codes(codes_raw, list(pool))
+            trace.record("ranking", _trace_ranking_payload(state, final_list), ranking_duration)
             try:
                 async for piece in pipeline_llm.stream_encoding_rationale(
                     state["ehr_text"],
@@ -193,10 +284,12 @@ async def run_icd_pipeline(ehr_text: str) -> AsyncGenerator[Dict[str, Any], None
                     yield {"event": "token", "data": json.dumps({"text": piece}, ensure_ascii=False)}
                     await asyncio.sleep(0)
             except asyncio.CancelledError:
+                trace.write()
                 raise
             yield {"event": "final", "data": json.dumps({"codes": final_list}, ensure_ascii=False)}
 
         yield {"event": "step", "data": json.dumps({"node": sse_node, "status": "done"}, ensure_ascii=False)}
         await asyncio.sleep(0.05)
 
+    trace.write()
     yield {"event": "done", "data": "{}"}

@@ -8,7 +8,7 @@ import os
 import sys
 from typing import Any
 
-from NRE import extract_entities, json_default, load_runtime_config
+from NRE import extract_entities_with_negated, json_default, load_runtime_config
 
 for _k in (
     "HTTP_PROXY",
@@ -53,7 +53,7 @@ def extract_medical_entities(text: str) -> dict[str, Any]:
     config = load_runtime_config()
     enable_rr = bool(config.get("enable_rr", True))
     # 否定实体已由 NRE.extract_entities() 依据原文和偏移统一过滤。
-    ner_items = extract_entities(clean_text)
+    ner_items, negated_entities = extract_entities_with_negated(clean_text)
 
     rr_items: list[dict[str, Any]] = []
     rr_types = config.get("rr_types") or ["dis", "sym", "dru", "pro"]
@@ -69,7 +69,6 @@ def extract_medical_entities(text: str) -> dict[str, Any]:
     rr_items = _format_output_rows(rr_items)
 
     return {
-        "text": clean_text,
         "entity_count": len(ner_items),
         "dis_count": len(rr_items),
         "rr_count": len(rr_items),
@@ -77,6 +76,7 @@ def extract_medical_entities(text: str) -> dict[str, Any]:
         "rr_types": list(rr_types),
         "ner_items": ner_items,
         "rr_items": rr_items,
+        "negated_entities": negated_entities,
     }
 
 

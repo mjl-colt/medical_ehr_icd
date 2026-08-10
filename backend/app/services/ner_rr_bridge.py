@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -39,6 +40,19 @@ def _ensure_ner_rr_path() -> None:
     root = str(_NER_RR_DIR.resolve())
     if root not in sys.path:
         sys.path.insert(0, root)
+
+
+def is_llm_standardization_enabled() -> bool:
+    """读取本地 NER 配置；配置缺失或格式异常时默认关闭 LLM 标准化。"""
+    config_path = _NER_RR_DIR / "ner_config.json"
+    try:
+        with config_path.open("r", encoding="utf-8") as file:
+            config = json.load(file)
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(config, dict):
+        return False
+    return bool(config.get("enable_llm_standardization", False))
 
 
 def split_normalized_segments(normalized_result: str, rr_list: List[Any]) -> List[str]:

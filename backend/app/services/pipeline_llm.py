@@ -143,15 +143,10 @@ async def extract_entities(ehr: str) -> List[Dict[str, Any]]:
     return out
 
 
-async def standardize_entities(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    if not entities:
-        return []
-    prompt = prompts.STANDARDIZE_V1.format(entities_json=json.dumps(entities, ensure_ascii=False)[:8000])
-    data = await llm_json_from_user_prompt(prompt)
-    if not isinstance(data, list):
-        norm_map = {}
-    else:
-        norm_map = {str(x.get("raw", "")): str(x.get("normalized", "")).strip() for x in data if isinstance(x, dict)}
+def normalized_entities_from_map(
+    entities: List[Dict[str, Any]], norm_map: Dict[str, str] | None = None
+) -> List[Dict[str, Any]]:
+    """统一构造标准化结果；未提供映射时保留 NER 原词。"""
     out: List[Dict[str, Any]] = []
     for e in entities:
         raw = e["raw"]
@@ -166,6 +161,27 @@ async def standardize_entities(entities: List[Dict[str, Any]]) -> List[Dict[str,
                 row[k] = e[k]
         out.append(row)
     return out
+
+
+async def standardize_entities(
+    entities: List[Dict[str, Any]], *, enable_llm: bool = False
+) -> List[Dict[str, Any]]:
+    if not entities:
+        return []
+    if not enable_llm:
+        return normalized_entities_from_map(entities)
+
+    prompt = prompts.STANDARDIZE_V1.format(entities_json=json.dumps(entities, ensure_ascii=False)[:8000])
+    data = await llm_json_from_user_prompt(prompt)
+    if not isinstance(data, list):
+        norm_map = {}
+    else:
+        norm_map = {
+            str(x.get("raw", "")): str(x.get("normalized", "")).strip()
+            for x in data
+            if isinstance(x, dict)
+        }
+    return normalized_entities_from_map(entities, norm_map)
 
 
 # async def knowledge_card(ehr: str, entity: str) -> str:

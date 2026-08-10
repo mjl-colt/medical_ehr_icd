@@ -30,7 +30,6 @@ async def extract_entities(payload: ExtractRequest) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"????: {exc}") from exc
 
     return {
-        "text": text,
         "entity_display": display,
         "pipeline_entities": pipeline,
         "pipeline_entity_count": len(pipeline),

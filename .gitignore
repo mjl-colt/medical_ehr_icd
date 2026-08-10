@@ -33,6 +33,7 @@ frontend/dist/
 *.log
 *.tmp
 *.temp
+backend/logs/
 
 # Claude Code local config
 .claude/

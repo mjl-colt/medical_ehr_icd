@@ -29,7 +29,7 @@ conda activate yiliao
 - `test.py`：本地交互脚本，同时封装 `extract_medical_entities()`
 - `NRE.py`：NER 模型加载、分段推理、实体过滤
 - `rr_segmentation.py`：疾病 RR 细分
-- `nre_config.json`：运行时配置
+- `ner_config.json`：运行时配置
 - `ner_mapping.json`：NER 错别字与英文缩写直接映射；修改后下次请求生效
 - `convert_imcs_data.py`：将项目根目录的 `IMCS-V2_train.json` 转成前端可手动选择的批量输入 JSON
 
@@ -122,7 +122,6 @@ ss -lntp | grep 8001
 
 ```json
 {
-  "text": "...",
   "entity_count": 0,
   "dis_count": 0,
   "ner_items": [],
@@ -130,7 +129,6 @@ ss -lntp | grep 8001
 }
 ```
 
-- `text`：输入原文
 - `entity_count`：`output_types` 过滤后的实体总数，也就是 `ner_items` 的条数
 - `dis_count`：`rr_items` 中疾病实体总数
 - `ner_items`：实体抽取结果列表
@@ -171,11 +169,12 @@ ss -lntp | grep 8001
 
 ## 配置
 
-`NRE.py` 每次请求都会读取 `nre_config.json`：
+`NRE.py` 每次请求都会读取 `ner_config.json`：
 
 ```json
 {
   "enable_rr": false,
+  "enable_llm_standardization": false,
   "output_types": ["dis", "dru"]
 }
 ```
@@ -183,6 +182,7 @@ ss -lntp | grep 8001
 - `output_types=["dis", "dru"]`：控制输出的实体 `type`
 - `enable_rr=false`：只输出 `NER` 结果，不调用 `RR`
 - `enable_rr=true`：对疾病实体继续执行 `RR`
+- `enable_llm_standardization=true`：后端调用 LLM 对 NER 实体标准化；默认 `false`，此时不调用 LLM，直接以实体 `raw` 作为 `normalized`
 - 修改配置后，新请求会直接生效
 
 ### NER 映射
