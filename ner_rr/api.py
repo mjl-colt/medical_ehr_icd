@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from NRE import json_default
+from NER import json_default
 from test import extract_medical_entities
 
 

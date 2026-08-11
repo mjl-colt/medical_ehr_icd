@@ -7,10 +7,6 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-import httpx
-
-from app.core.config import get_settings
-
 _NER_RR_DIR = Path(__file__).resolve().parents[3] / "ner_rr"
 
 # ???? ? ????????????? UI ???
@@ -164,25 +160,8 @@ def rr_result_to_entities(extract_result: dict[str, Any]) -> Tuple[List[Dict[str
     return display, pipeline
 
 
-async def _extract_with_remote_api(ehr: str, url: str) -> dict[str, Any]:
-    settings = get_settings()
-    async with httpx.AsyncClient(timeout=float(settings.ner_rr_api_timeout_sec), trust_env=False) as client:
-        res = await client.post(url, json={"text": ehr})
-        res.raise_for_status()
-        data = res.json()
-    if not isinstance(data, dict):
-        raise ValueError("ner_rr API 返回结构不是 JSON 对象")
-    return data
-
-
 async def extract_with_ner_rr(ehr: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], dict[str, Any]]:
-    """ NER+RR """
-    settings = get_settings()
-    api_url = settings.ner_rr_api_url.strip()
-    if api_url:
-        result = await _extract_with_remote_api(ehr, api_url)
-        display, pipeline = rr_result_to_entities(result)
-        return display, pipeline, result
+    """只调用项目部署机上的本地 ModelScope NER。"""
 
     def _run() -> dict[str, Any]:
         _ensure_ner_rr_path()

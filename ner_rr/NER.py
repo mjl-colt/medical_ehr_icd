@@ -13,7 +13,7 @@ from modelscope.utils.constant import Tasks
 
 _PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR_NAME = "nlp_raner_named-entity-recognition_chinese-base-cmeee"
-MODEL_ROOT_DIR = "model"
+MODEL_PATH = "/home/a1002/model/nlp_raner_named-entity-recognition_chinese-base-cmeee"
 MAX_SEGMENT_CHARS = 240
 _STRONG_BREAK_CHARS = set("。！？；;.!?\n")
 _WEAK_BREAK_CHARS = set("，、, ")
@@ -77,17 +77,11 @@ _suppress_third_party_noise()
 
 
 def _resolve_model_source() -> str:
-    candidate_paths = [
-        os.path.join(_PROJECT_DIR, MODEL_ROOT_DIR, MODEL_DIR_NAME),
-        os.path.join(_PROJECT_DIR, MODEL_ROOT_DIR),
-    ]
-    for path in candidate_paths:
-        if os.path.isdir(path):
-            return path
-    searched = "\n".join(f"- {path}" for path in candidate_paths)
+    if os.path.isdir(MODEL_PATH):
+        return MODEL_PATH
     raise FileNotFoundError(
-        "未找到本地预训练模型。请将模型目录放到以下任一路径：\n"
-        f"{searched}"
+        "未找到本地预训练模型。请将 "
+        f"{MODEL_DIR_NAME} 放到 /home/a1002/model 文件夹下。"
     )
 
 

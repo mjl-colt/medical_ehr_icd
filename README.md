@@ -20,7 +20,7 @@ flowchart LR
   E --> F[输出 ICD-10 候选编码]
 ```
 
-1. **医学实体抽取（NER）**：使用 `ner_rr/NRE.py` 和 ModelScope 模型抽取疾病、症状、药物、检查等实体。
+1. **医学实体抽取（NER）**：使用 `ner_rr/NER.py` 和本地 ModelScope 模型抽取疾病、症状实体。
 2. **RR 拆分**：使用 `ner_rr/rr_segmentation.py` 对复合医学实体进行拆分，输出 `RR` 结果，并在 `normalized_result` 中用 `##` 连接子实体。
 3. **实体展开**：后端将 `##` 和 `#` 分隔的实体展开为更细粒度的医学术语，提升后续 ICD 检索召回效果。
 4. **ICD 编码**：后端完成术语标准化、ICD-10 候选检索、多视角排序和最终编码协调。
@@ -31,11 +31,10 @@ flowchart LR
 medical_ehr_icd/
 ├── README.md
 ├── ner_rr/                 # api_nre_dis_rr：NER + RR
-│   ├── NRE.py
+│   ├── NER.py
 │   ├── rr_segmentation.py
 │   ├── ner_config.json
 │   ├── test.py             # extract_medical_entities()
-│   └── model/              # ModelScope NER 模型
 ├── backend/                # FastAPI + ICD 编码服务
 │   └── app/
 │       ├── services/ner_rr_bridge.py   # 调用 ner_rr
@@ -67,7 +66,7 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-如果需要启用本地 NER+RR（`NER_USE_LOCAL_RR=true`），还需要安装 `ner_rr` 依赖：
+本地 NER 需要安装 `ner_rr` 依赖：
 
 ```bash
 pip install -r ../ner_rr/requirements.txt
@@ -205,9 +204,6 @@ curl -N -X POST "http://127.0.0.1:8000/api/chat/stream" \
 
 | 变量 | 说明 |
 | --- | --- |
-| `NER_USE_LOCAL_RR` | `true` 表示启用 `ner_rr` 实体服务；`false` 表示使用后端备用抽取逻辑 |
-| `NER_RR_API_URL` | 远程 `ner_rr` HTTP 接口，例如 `http://114.213.214.250:8001/extract`；留空则使用项目内本地 `ner_rr` |
-| `NER_RR_API_TIMEOUT_SEC` | 调用远程 `ner_rr` 的超时时间，默认 120 秒 |
 | `LLM_API_KEY` | DeepSeek / OpenAI 兼容接口 Key |
 | `FAST_MODE` | `true` 表示启用简化编码流程 |
 | `USE_MOCK_SSE` | `true` 表示使用 Mock 流式结果 |

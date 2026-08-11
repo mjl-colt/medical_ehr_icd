@@ -57,15 +57,6 @@ class Settings(BaseSettings):
     icd_rag_index_path: str = ""
     icd_rag_meta_path: str = ""
     icd_rag_device: str = ""
-    # 可选：Transformers 医学 NER（需 pip install torch transformers）
-    ner_use_hf: bool = False
-    ner_hf_model: str = "iioSnail/bert-base-chinese-medical-ner"
-    # 使用项目内 ner_rr（api_nre_dis_rr）做 NER + RR；为 false 时回退 LLM+规则 NER
-    ner_use_local_rr: bool = True
-    # 远程 ner_rr HTTP 服务；配置后优先 POST 到该地址，例如 http://114.213.214.250:8001/extract
-    ner_rr_api_url: str = ""
-    ner_rr_api_timeout_sec: float = 120.0
-
     fast_mode: bool = False
     use_mock_sse: bool = False
 

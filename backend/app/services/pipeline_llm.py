@@ -72,42 +72,6 @@ def _filter_rank_items(
     ]
 
 
-def _coerce_json_to_list(data: Any) -> List[Any]:
-    if isinstance(data, list):
-        return data
-    if isinstance(data, dict):
-        for key in ("entities", "items", "data", "result", "mentions"):
-            v = data.get(key)
-            if isinstance(v, list):
-                return v
-    return []
-
-
-def _ner_items_from_json(data: Any) -> List[Dict[str, Any]]:
-    rows = _coerce_json_to_list(data)
-    out: List[Dict[str, Any]] = []
-    for item in rows[:14]:
-        if not isinstance(item, dict):
-            continue
-        raw = (
-            str(item.get("raw") or item.get("text") or item.get("mention") or item.get("span") or "")
-            .strip()
-        )
-        if not raw:
-            continue
-        row: Dict[str, Any] = {"raw": raw, "type": str(item.get("type", "disease"))}
-        for key in ("start", "end"):
-            if item.get(key) is not None:
-                try:
-                    row[key] = int(item[key])
-                except (TypeError, ValueError):
-                    pass
-        if item.get("source"):
-            row["source"] = str(item["source"])
-        out.append(row)
-    return out
-
-
 async def llm_json_from_user_prompt(user_prompt: str, *, temperature: float = 0.12) -> Any:
     s = get_settings()
     msgs = _with_system(user_prompt)
@@ -123,24 +87,6 @@ async def llm_json_from_user_prompt(user_prompt: str, *, temperature: float = 0.
             return jsonutil.parse_json_block(text)
         except (json.JSONDecodeError, ValueError):
             return []
-
-
-async def extract_entities(ehr: str) -> List[Dict[str, Any]]:
-    trimmed = ehr.strip()
-    prompt = prompts.NER_EXTRACT_V1.format(ehr=ehr[:12000])
-    data = await llm_json_from_user_prompt(prompt)
-    out = _ner_items_from_json(data)
-    for x in out:
-        x.setdefault("source", "llm")
-    if not out and len(trimmed) > 20:
-        data2 = await llm_json_from_user_prompt(
-            prompts.NER_BROAD_FALLBACK_V1.format(ehr=ehr[:12000]),
-            temperature=0.18,
-        )
-        out = _ner_items_from_json(data2)
-        for x in out:
-            x["source"] = "llm_broad"
-    return out
 
 
 def normalized_entities_from_map(

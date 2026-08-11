@@ -8,7 +8,7 @@ import os
 import sys
 from typing import Any
 
-from NRE import extract_entities_with_negated, json_default, load_runtime_config
+from NER import extract_entities_with_negated, json_default, load_runtime_config
 
 for _k in (
     "HTTP_PROXY",
@@ -52,7 +52,7 @@ def extract_medical_entities(text: str) -> dict[str, Any]:
 
     config = load_runtime_config()
     enable_rr = bool(config.get("enable_rr", True))
-    # 否定实体已由 NRE.extract_entities() 依据原文和偏移统一过滤。
+    # 否定实体已由 NER.extract_entities() 依据原文和偏移统一过滤。
     ner_items, negated_entities = extract_entities_with_negated(clean_text)
 
     rr_items: list[dict[str, Any]] = []

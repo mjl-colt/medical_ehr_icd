@@ -15,7 +15,7 @@ conda activate yiliao
 
 中文 EHR 文本处理项目，分两步：
 
-- `NRE.py`：医学实体抽取
+- `NER.py`：医学实体抽取
 - `rr_segmentation.py`：仅对 `type=dis` 的疾病实体做 RR 细分
 
 当前提供两个入口：
@@ -27,11 +27,21 @@ conda activate yiliao
 
 - `api.py`：FastAPI 服务，提供 `/health` 和 `/extract`
 - `test.py`：本地交互脚本，同时封装 `extract_medical_entities()`
-- `NRE.py`：NER 模型加载、分段推理、实体过滤
+- `NER.py`：NER 模型加载、分段推理、实体过滤
 - `rr_segmentation.py`：疾病 RR 细分
 - `ner_config.json`：运行时配置
 - `ner_mapping.json`：NER 错别字与英文缩写直接映射；修改后下次请求生效
 - `convert_imcs_data.py`：将项目根目录的 `IMCS-V2_train.json` 转成前端可手动选择的批量输入 JSON
+
+## 本地模型目录
+
+NER 只读取以下固定路径，不调用远程 NER、LLM NER 或 HuggingFace NER：
+
+```text
+/home/a1002/model/nlp_raner_named-entity-recognition_chinese-base-cmeee
+```
+
+若模型缺失，请将目录 `nlp_raner_named-entity-recognition_chinese-base-cmeee` 放到 `/home/a1002/model` 下。
 
 ## IMCS-V2 批量输入转换
 
@@ -169,7 +179,7 @@ ss -lntp | grep 8001
 
 ## 配置
 
-`NRE.py` 每次请求都会读取 `ner_config.json`：
+`NER.py` 每次请求都会读取 `ner_config.json`：
 
 ```json
 {
