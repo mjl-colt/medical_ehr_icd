@@ -107,7 +107,7 @@ def load_runtime_config() -> dict[str, Any]:
     default_config: dict[str, Any] = {
         "output_types": [],
         "enable_rr": True,
-        "enable_llm_standardization": False,
+        "enable_llm_standardization": True,
         "rr_types": ["dis", "sym", "dru", "pro"],
     }
     if not os.path.isfile(_CONFIG_PATH):
@@ -134,7 +134,7 @@ def load_runtime_config() -> dict[str, Any]:
         normalized_rr_types = ["dis", "sym", "dru", "pro"]
 
     enable_rr = raw.get("enable_rr", True)
-    enable_llm_standardization = raw.get("enable_llm_standardization", False)
+    enable_llm_standardization = raw.get("enable_llm_standardization", True)
     return {
         "output_types": normalized_types,
         "enable_rr": bool(enable_rr),

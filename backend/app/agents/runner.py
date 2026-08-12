@@ -62,7 +62,7 @@ def _trace_entities(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     for item in items:
         row: Dict[str, Any] = {}
-        for key in ("raw", "normalized", "type", "start", "end"):
+        for key in ("raw", "normalized", "type", "keep", "start", "end"):
             if key in item and item.get(key) is not None:
                 row[key] = item[key]
         if row:
@@ -88,8 +88,7 @@ def _trace_stage_payload(key: str, state: nodes.CodingState) -> Dict[str, Any]:
             return {"enabled": False}
         return {
             "enabled": True,
-            "input_entities": _trace_entities(state.get("entities") or []),
-            "output_entities": _trace_entities(state.get("normalized") or []),
+            "entities": _trace_entities(state.get("standardized_entities") or []),
         }
     if key == "kcr":
         cards = dict(state.get("knowledge_cards") or {})
