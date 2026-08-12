@@ -25,14 +25,16 @@ def test_strip_markdown():
     assert "http" not in t
 
 
-def test_merge_icd_candidate_sources_prefers_higher_score():
+def test_merge_icd_candidate_sources_uses_rrf_and_keeps_both_sources():
     csv_h = [{"code": "A", "name": "a", "score": 0.4, "match_reason": "x"}]
     rag_h = [{"code": "A", "name": "a", "score": 0.85, "match_reason": "y", "rag_similarity": 0.9}]
     out = merge_icd_candidate_sources(csv_h, rag_h, max_total=10, merge_min_score=0.1)
     assert len(out) == 1
     assert out[0]["code"] == "A"
-    assert out[0]["score"] == 0.85
-    assert out[0]["retrieval_source"] == "rag"
+    assert out[0]["score"] == 1.0
+    assert out[0]["retrieval_source"] == "csv+rag"
+    assert out[0]["csv_rank"] == 1
+    assert out[0]["rag_rank"] == 1
 
 
 def test_build_rag_queries_only_from_knowledge_cards():
@@ -83,7 +85,13 @@ async def test_retrieve_candidates_csv_only_without_rag_flag(monkeypatch):
     cfg.get_settings.cache_clear()
     state = {
         "ehr_text": "初步诊断：2型糖尿病不伴有并发症。",
-        "normalized": [],
+        "normalized": [
+            {
+                "raw": "2型糖尿病",
+                "normalized": "2型糖尿病",
+                "type": "dis",
+            }
+        ],
         "knowledge_cards": {},
     }
     rows = await retrieve_candidates(state, max_total=12)

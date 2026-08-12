@@ -48,6 +48,20 @@ class Settings(BaseSettings):
     icd_csv_supplement_min_score: Annotated[float, Field(ge=0.0, le=1.0)] = 0.012
     icd_csv_min_score: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
     icd_merge_min_score: Annotated[Optional[float], Field(ge=0.0, le=1.0)] = None
+    # CSV 疾病名称 BM25：无 gold 数据前采用偏召回的基线，阈值默认关闭。
+    icd_bm25_k1: Annotated[float, Field(gt=0.0, le=10.0)] = 1.5
+    icd_bm25_b: Annotated[float, Field(ge=0.0, le=1.0)] = 0.5
+    icd_bm25_per_variant_top_k: Annotated[int, Field(ge=1, le=500)] = 50
+    icd_bm25_min_score: Annotated[float, Field(ge=0.0)] = 0.0
+    icd_bm25_min_relative_score: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
+    icd_bm25_raw_weight: Annotated[float, Field(gt=0.0, le=10.0)] = 0.9
+    icd_bm25_dis_weight: Annotated[float, Field(gt=0.0, le=10.0)] = 1.2
+    icd_bm25_sym_weight: Annotated[float, Field(gt=0.0, le=10.0)] = 1.0
+    icd_bm25_entity_rrf_k: Annotated[int, Field(ge=1, le=1000)] = 60
+    # CSV BM25 与知识卡 FAISS 只按各自排名做融合，避免比较异构原始分数。
+    icd_dual_rrf_k: Annotated[int, Field(ge=1, le=1000)] = 60
+    icd_dual_bm25_weight: Annotated[float, Field(gt=0.0, le=10.0)] = 1.0
+    icd_dual_rag_weight: Annotated[float, Field(gt=0.0, le=10.0)] = 1.0
     # GTE 系多语种嵌入（中文 ICD 友好）；可改为其它 HuggingFace 句向量模型
     icd_rag_embed_model: str = "Alibaba-NLP/gte-multilingual-base"
     icd_rag_top_k: Annotated[int, Field(ge=1, le=500)] = 12

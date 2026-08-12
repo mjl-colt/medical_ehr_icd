@@ -1,11 +1,12 @@
-"""基于实体与病历结构的加权 ICD 检索查询构造；可选 FAISS RAG（输入仅知识卡，输出 ICD 候选，与 CSV 合并）；支持分组LLM粗排。"""
+"""基于医学实体的 ICD 文本检索；可选知识卡 FAISS 检索与分组 LLM 粗排。"""
 from __future__ import annotations
 
+import asyncio
 import random
-import re
 import time
 from typing import Any, Dict, List, Mapping, Tuple
 
+from app.core.config import get_settings
 from app.core.logger import get_logger
 from app.services import icd_catalog
 from app.services.ablation_metrics import get_recorder
@@ -16,75 +17,93 @@ logger = get_logger("icd_retrieval")
 # 候选数超过此阈值才触发LLM粗排分组
 COARSE_RANK_THRESHOLD = 10
 
-# (实体 source|section, 乘数)
-_WEIGHT_HINTS: List[Tuple[str, float]] = [
-    ("rule_diagnosis", 2.2),
-    ("rule_chief", 1.85),
-    ("rule_history", 1.35),
-    ("rule_past", 1.25),
-    ("rule_aux", 1.15),
-    ("rule_pe", 1.1),
-    ("rule_tx", 1.05),
-    ("rule_abbrev", 1.3),
-    ("hf", 1.2),
-    ("llm", 1.0),
-    ("merged", 1.0),
-]
+_ENTITY_TYPE_ALIASES = {
+    "dis": "dis",
+    "disease": "dis",
+    "sym": "sym",
+    "symptom": "sym",
+}
 
 
-def _source_multiplier(source: str | None, section: str | None, etype: str | None) -> float:
-    s = (source or "").lower()
-    sec = (section or "").lower()
-    base = 1.0
-    for prefix, w in _WEIGHT_HINTS:
-        if s.startswith(prefix) or s == prefix:
-            base = max(base, w)
-    if sec == "diagnosis":
-        base = max(base, 2.0)
-    if sec == "chief":
-        base = max(base, 1.75)
-    # 本地 NER 使用短码 dis/sym；疾病是 ICD-10 召回的主输入，症状只作补充。
-    if etype in {"dis", "disease"}:
-        base *= 1.35
-    elif etype in {"sym", "symptom"}:
-        base *= 1.0
-    return base
+def _prepare_csv_entities(
+    entities: List[Dict[str, Any]],
+    query_limit: int,
+) -> List[Dict[str, Any]]:
+    """按标准化概念去重并截断，完整保留每个选中概念的首个实体映射。"""
+    if int(query_limit) <= 0:
+        return []
+    selected: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in entities:
+        if not isinstance(item, Mapping):
+            continue
+        entity_type = _ENTITY_TYPE_ALIASES.get(str(item.get("type") or "").strip().lower())
+        if entity_type is None:
+            continue
+        normalized = str(item.get("normalized") or "").strip()
+        raw = str(item.get("raw") or "").strip()
+        concept = normalized or raw
+        if not concept or concept in seen:
+            continue
+        seen.add(concept)
+        selected.append(dict(item))
+        if len(selected) >= int(query_limit):
+            break
+    return selected
+
+
+async def _run_sync_in_thread(function, *args):
+    if hasattr(asyncio, "to_thread"):
+        return await asyncio.to_thread(function, *args)
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, function, *args)
+
+
+def build_entity_queries(
+    normalized: List[Dict[str, Any]],
+    *,
+    dis_weight: float,
+    sym_weight: float,
+    raw_weight: float,
+) -> List[Tuple[str, float]]:
+    """从标准化结果生成查询；不读取 EHR、来源或病历章节。"""
+    weighted: List[Tuple[str, float]] = []
+    type_weights = {"dis": float(dis_weight), "sym": float(sym_weight)}
+
+    for item in normalized:
+        if not isinstance(item, Mapping):
+            continue
+        entity_type = _ENTITY_TYPE_ALIASES.get(str(item.get("type") or "").strip().lower())
+        if entity_type is None:
+            continue
+        base_weight = type_weights[entity_type]
+        normalized_text = str(item.get("normalized") or "").strip()
+        raw_text = str(item.get("raw") or "").strip()
+        if normalized_text:
+            weighted.append((normalized_text, base_weight))
+        if raw_text and raw_text != normalized_text:
+            weighted.append((raw_text, base_weight * float(raw_weight)))
+
+    return weighted
 
 
 def build_weighted_queries(
     state: Mapping[str, Any],
     max_queries: int = 18,
 ) -> List[Tuple[str, float]]:
-    ehr = state.get("ehr_text") or ""
-    weighted: List[Tuple[str, float]] = []
-
-    # 全文上下文（较低权）
-    chunk = ehr[:1600].strip()
-    if chunk:
-        weighted.append((chunk, 0.55))
-
-    # 病历标题块加权（主诉、诊断行）
-    for label, mult in [
-        ("主诉", 1.9),
-        ("初步诊断", 2.1),
-        ("诊断", 1.7),
-        ("现病史", 1.25),
-    ]:
-        for m in re.finditer(rf"{label}[：:]\s*([^\n\r]{{2,240}})", ehr):
-            weighted.append((m.group(1).strip(), mult))
-
-    normalized = state.get("normalized") or []
-    for n in normalized:
-        raw = str(n.get("raw") or "").strip()
-        norm = str(n.get("normalized") or "").strip()
-        src = str(n.get("source") or "")
-        sec = str(n.get("section") or "")
-        etype = str(n.get("type") or "")
-        m = _source_multiplier(src, sec, etype)
-        if norm:
-            weighted.append((norm, m))
-        if raw and raw != norm:
-            weighted.append((raw, m * 0.92))
+    if int(max_queries) <= 0:
+        return []
+    settings = get_settings()
+    selected = _prepare_csv_entities(
+        [dict(item) for item in list(state.get("normalized") or []) if isinstance(item, Mapping)],
+        max_queries,
+    )
+    weighted = build_entity_queries(
+        selected,
+        dis_weight=float(getattr(settings, "icd_bm25_dis_weight", 1.2)),
+        sym_weight=float(getattr(settings, "icd_bm25_sym_weight", 1.0)),
+        raw_weight=float(getattr(settings, "icd_bm25_raw_weight", 0.9)),
+    )
 
     # 去重查询串（保留较高权重）
     best: Dict[str, float] = {}
@@ -98,7 +117,7 @@ def build_weighted_queries(
             best[key] = w
 
     merged_list = sorted(best.items(), key=lambda x: -x[1])
-    return [(q, w) for q, w in merged_list[: max(0, int(max_queries))]]
+    return [(q, w) for q, w in merged_list]
 
 
 def build_rag_queries_from_knowledge_cards(
@@ -136,30 +155,102 @@ def merge_icd_candidate_sources(
     *,
     max_total: int,
     merge_min_score: float,
+    csv_weight: float = 1.0,
+    rag_weight: float = 1.0,
+    rrf_k: int = 60,
 ) -> List[Dict[str, Any]]:
-    """按 code 去重，保留较高 score，过滤极低分，按 score 降序截断。"""
-    best: Dict[str, Dict[str, Any]] = {}
+    """用加权 RRF 融合 CSV BM25 与 RAG 排名，并按 code 去重。
 
-    def ingest(items: List[Dict[str, Any]], tag: str) -> None:
-        for item in items:
+    两路检索分数不在同一量纲，融合只使用各自输入列表中的名次。原始
+    ``score`` 仅作为审计信息保留；兼容参数 ``merge_min_score`` 不再用于
+    跨源过滤，避免用余弦阈值误删低原始分的 BM25 命中。
+    """
+
+    def finite_nonnegative(value: Any, default: float) -> float:
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return default
+        if not -float("inf") < parsed < float("inf"):
+            return default
+        return max(0.0, parsed)
+
+    csv_w = finite_nonnegative(csv_weight, 1.0)
+    rag_w = finite_nonnegative(rag_weight, 1.0)
+    try:
+        k = max(0, int(rrf_k))
+    except (TypeError, ValueError):
+        k = 60
+
+    # 参数保留以兼容已有调用；RRF 不能用异构的源内原始分数做统一门槛。
+    _ = merge_min_score
+    fused: Dict[str, Dict[str, Any]] = {}
+    first_seen = 0
+
+    def ingest(items: List[Dict[str, Any]], tag: str, weight: float) -> None:
+        nonlocal first_seen
+        seen_in_source: set[str] = set()
+        for rank, item in enumerate(items, start=1):
             code = str(item.get("code", "")).strip()
-            if not code:
+            if not code or code in seen_in_source:
                 continue
-            try:
-                sc = float(item.get("score", 0.0))
-            except (TypeError, ValueError):
-                sc = 0.0
-            cur = best.get(code)
-            row = {**item, "retrieval_source": tag}
-            if cur is None or sc > float(cur.get("score", 0.0)):
-                best[code] = row
+            seen_in_source.add(code)
 
-    ingest(csv_hits, "csv")
-    ingest(rag_hits, "rag")
+            contribution = weight / float(k + rank)
+            raw_score = item.get("score", 0.0)
+            meta = fused.get(code)
+            if meta is None:
+                meta = {
+                    "rrf_score": 0.0,
+                    "first_seen": first_seen,
+                    "primary_contribution": -1.0,
+                    "primary": {},
+                    "sources": [],
+                }
+                fused[code] = meta
+                first_seen += 1
 
-    merged = [x for x in best.values() if float(x.get("score", 0.0)) >= merge_min_score]
-    merged.sort(key=lambda x: -float(x.get("score", 0.0)))
-    return merged[:max_total]
+            meta["rrf_score"] += contribution
+            meta["sources"].append(tag)
+            meta[f"{tag}_rank"] = rank
+            meta[f"{tag}_score"] = raw_score
+            meta[f"{tag}_rrf_contribution"] = contribution
+
+            # 主候选保留整行 metadata；贡献相同时按 CSV→RAG 的摄入顺序稳定决胜。
+            if contribution > float(meta["primary_contribution"]):
+                meta["primary"] = dict(item)
+                meta["primary_contribution"] = contribution
+
+    ingest(csv_hits, "csv", csv_w)
+    ingest(rag_hits, "rag", rag_w)
+    if not fused or max_total <= 0:
+        return []
+
+    ranked = sorted(
+        fused.items(),
+        key=lambda pair: (-float(pair[1]["rrf_score"]), int(pair[1]["first_seen"])),
+    )
+    # 使用配置权重对应的理论 Rank-1 上限，分数在不同请求/候选集合间稳定。
+    theoretical_max = (csv_w + rag_w) / float(k + 1)
+
+    output: List[Dict[str, Any]] = []
+    for code, meta in ranked[:max_total]:
+        row = dict(meta["primary"])
+        row["code"] = code
+        row["retrieval_source"] = "+".join(meta["sources"])
+        row["score"] = round(
+            min(1.0, float(meta["rrf_score"]) / theoretical_max)
+            if theoretical_max > 0.0
+            else 0.0,
+            6,
+        )
+        row["rrf_score"] = float(meta["rrf_score"])
+        for tag in meta["sources"]:
+            row[f"{tag}_rank"] = meta[f"{tag}_rank"]
+            row[f"{tag}_score"] = meta[f"{tag}_score"]
+            row[f"{tag}_rrf_contribution"] = meta[f"{tag}_rrf_contribution"]
+        output.append(row)
+    return output
 
 
 # ===== 分组粗排 =====
@@ -329,24 +420,37 @@ def _handle_rag_unavailable(policy: str, message: str) -> List[Dict[str, Any]]:
 
 
 def _search_csv_candidates(
-    weighted_queries: List[Tuple[str, float]],
+    entities: List[Dict[str, Any]],
     ehr: str,
     settings: Any,
     recall_cap: int,
 ) -> List[Dict[str, Any]]:
-    if not weighted_queries:
-        rows = icd_catalog.search_icd([ehr[:1200]], max_total=recall_cap)
-    else:
-        rows = icd_catalog.search_icd_weighted(
-            weighted_queries,
-            max_total=recall_cap,
-            per_query_cap=int(getattr(settings, "icd_csv_per_query_cap", 14)),
-            query_limit=int(getattr(settings, "icd_csv_query_limit", 18)),
-            hit_min_score=float(getattr(settings, "icd_csv_hit_min_score", 0.008)),
-            supplement_min_score=float(getattr(settings, "icd_csv_supplement_min_score", 0.012)),
-        )
-    floor = float(getattr(settings, "icd_csv_min_score", 0.0))
-    output = [row for row in rows if float(row.get("score", 0.0)) >= floor]
+    # ``ehr`` 保留在固定内部签名中，CSV 路不再使用全文作为兜底查询。
+    _ = ehr
+    entities = _prepare_csv_entities(
+        entities,
+        int(getattr(settings, "icd_csv_query_limit", 18)),
+    )
+    if not entities:
+        return []
+    # 通过兼容包装器承接结构化实体；旧测试/离线调用仍可 patch 同一入口。
+    rows = icd_catalog.search_icd_weighted(
+        entities,
+        max_total=recall_cap,
+        per_query_cap=int(getattr(settings, "icd_bm25_per_variant_top_k", 50)),
+        query_limit=len(entities),
+        min_bm25_score=float(getattr(settings, "icd_bm25_min_score", 0.0)),
+        min_relative_score=float(getattr(settings, "icd_bm25_min_relative_score", 0.0)),
+        raw_weight=float(getattr(settings, "icd_bm25_raw_weight", 0.9)),
+        dis_weight=float(getattr(settings, "icd_bm25_dis_weight", 1.2)),
+        sym_weight=float(getattr(settings, "icd_bm25_sym_weight", 1.0)),
+        entity_rrf_k=int(getattr(settings, "icd_bm25_entity_rrf_k", 60)),
+        k1=float(getattr(settings, "icd_bm25_k1", 1.5)),
+        b=float(getattr(settings, "icd_bm25_b", 0.5)),
+    )
+    # BM25 原始绝对/相对阈值已在 ``search_icd_entities`` 内独立应用；
+    # 不再用旧展示分阈值二次裁剪。
+    output = list(rows)
     for row in output:
         row.setdefault("retrieval_source", "csv")
     return output
@@ -369,6 +473,11 @@ async def retrieve_candidates(
     )
     merge_floor = float(getattr(s, "icd_merge_min_score_effective", 0.12))
 
+    normalized_entities = [
+        dict(item)
+        for item in list(state.get("normalized") or [])
+        if isinstance(item, Mapping)
+    ]
     wq = build_weighted_queries(
         state,
         max_queries=int(getattr(s, "icd_csv_query_limit", 18)),
@@ -379,7 +488,13 @@ async def retrieve_candidates(
 
     csv_out: list[dict[str, Any]] = []
     if mode in {"csv", "dual"}:
-        csv_out = _search_csv_candidates(wq, ehr, s, recall_cap)
+        csv_out = await _run_sync_in_thread(
+            _search_csv_candidates,
+            normalized_entities,
+            ehr,
+            s,
+            recall_cap,
+        )
         recorder.record("retrieval.csv", {"candidates": list(csv_out)})
 
     rag_out: list[dict[str, Any]] = []
@@ -439,19 +554,28 @@ async def retrieve_candidates(
         recorder.record("retrieval.rag", {"candidates": list(rag_out)})
 
     if mode == "rag" and not rag_out and rag_policy == "fallback_csv":
-        csv_out = _search_csv_candidates(wq, ehr, s, recall_cap)
+        csv_out = await _run_sync_in_thread(
+            _search_csv_candidates,
+            normalized_entities,
+            ehr,
+            s,
+            recall_cap,
+        )
         recorder.record("retrieval.csv", {"candidates": list(csv_out), "fallback_from": "rag"})
-        merged = [row for row in csv_out if float(row.get("score", 0.0)) >= merge_floor]
+        merged = list(csv_out)
     elif mode == "csv":
-        merged = [x for x in csv_out if float(x.get("score", 0.0)) >= merge_floor]
+        merged = list(csv_out)
     elif mode == "rag":
-        merged = [x for x in rag_out if float(x.get("score", 0.0)) >= merge_floor]
+        merged = list(rag_out)
     else:
         merged = merge_icd_candidate_sources(
             csv_out,
             rag_out,
             max_total=recall_cap,
             merge_min_score=merge_floor,
+            csv_weight=float(getattr(s, "icd_dual_bm25_weight", 1.0)),
+            rag_weight=float(getattr(s, "icd_dual_rag_weight", 1.0)),
+            rrf_k=int(getattr(s, "icd_dual_rrf_k", 60)),
         )
 
     if not merged:

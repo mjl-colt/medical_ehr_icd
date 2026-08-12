@@ -202,7 +202,11 @@ async def test_retrieval_mode_dispatch(monkeypatch, mode, csv_calls, rag_calls):
     monkeypatch.setattr(icd_retrieval, "_get_rag_engine", lambda: Rag)
 
     rows = await icd_retrieval.retrieve_candidates(
-        {"ehr_text": "糖尿病", "normalized": [], "knowledge_cards": {"糖尿病": "card"}},
+        {
+            "ehr_text": "糖尿病",
+            "normalized": [{"raw": "糖尿病", "normalized": "糖尿病", "type": "dis"}],
+            "knowledge_cards": {"糖尿病": "card"},
+        },
         max_total=12,
     )
     assert calls == {"csv": csv_calls, "rag": rag_calls}
@@ -231,7 +235,12 @@ async def test_retrieval_records_sidecar_without_changing_candidate_shape(monkey
     monkeypatch.setattr(icd_retrieval, "build_weighted_queries", lambda state, max_queries=None: [("糖尿病", 1.0)])
 
     with experiment_recorder() as recorder:
-        rows = await icd_retrieval.retrieve_candidates({"ehr_text": "糖尿病"})
+        rows = await icd_retrieval.retrieve_candidates(
+            {
+                "ehr_text": "糖尿病",
+                "normalized": [{"raw": "糖尿病", "normalized": "糖尿病", "type": "dis"}],
+            }
+        )
 
     assert rows[0]["code"] == "A"
     stages = [event["stage"] for event in recorder.snapshot()["events"]]
@@ -275,7 +284,11 @@ async def test_rag_fallback_csv_policy_runs_csv_when_index_unavailable(monkeypat
     monkeypatch.setattr(icd_retrieval, "build_weighted_queries", lambda state, max_queries=None: [("糖尿病", 1.0)])
 
     rows = await icd_retrieval.retrieve_candidates(
-        {"ehr_text": "糖尿病", "knowledge_cards": {"糖尿病": "card"}}
+        {
+            "ehr_text": "糖尿病",
+            "normalized": [{"raw": "糖尿病", "normalized": "糖尿病", "type": "dis"}],
+            "knowledge_cards": {"糖尿病": "card"},
+        }
     )
 
     assert calls == {"csv": 1}
