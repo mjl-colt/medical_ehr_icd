@@ -1,3 +1,4 @@
+"""Agent nodes: individual pipeline steps for ICD coding."""
 from __future__ import annotations
 
 import asyncio
@@ -6,11 +7,17 @@ import time
 from typing import Any, Dict, List, TypedDict
 
 from app.core.config import get_settings
-from app.services import icd_retrieval, ner_service, pipeline_llm
-from app.services.ablation_metrics import get_recorder
+from app.core.logger import get_logger
+from app.services.icd import icd_retrieval
+from app.services.ner import ner_service
+from app.services import llm as pipeline_llm
+from app.services.ablation.ablation_metrics import get_recorder
+
+logger = get_logger("nodes")
 
 
 class CodingState(TypedDict, total=False):
+    """Pipeline state dictionary for ICD coding workflow."""
     ehr_text: str
     entities: List[Dict[str, Any]]
     entity_display: List[Dict[str, Any]]
@@ -24,56 +31,62 @@ class CodingState(TypedDict, total=False):
     outpatient_rank: List[Dict[str, Any]]
     coordinator_explanation: str
     final_codes: List[Dict[str, Any]]
-    # 内部字段：固定 runner 槽位间共享精排计划和结果，不进入业务输出/SSE
     _fine_rank_tasks: Dict[str, asyncio.Task]
     _fine_rank_results: Dict[str, List[Dict[str, Any]]]
     _fine_rank_plan_task: asyncio.Task
 
 
 async def ner_step(state: CodingState) -> Dict[str, Any]:
+    """Extract medical entities from EHR text."""
     display, entities, raw = await ner_service.extract_entities_with_display(state["ehr_text"])
-    out: Dict[str, Any] = {"entities": entities, "entity_display": display}
+    
+    out: Dict[str, Any] = {
+        "entities": entities,
+        "entity_display": display
+    }
+    
     if raw is not None:
         out["ner_result"] = raw
+    
     return out
 
 
 async def standardize_step(state: CodingState) -> Dict[str, Any]:
-    from app.services.ner_rr_bridge import is_llm_standardization_enabled
+    """Standardize extracted entities using optional LLM normalization."""
+    from app.services.ner.ner_rr_bridge import is_llm_standardization_enabled
 
     enabled = is_llm_standardization_enabled()
     normalized = await pipeline_llm.standardize_entities(
-        state.get("entities") or [],
+        state.get("entities", []),
         enable_llm=enabled,
     )
-    return {"normalized": normalized, "standardize_enabled": enabled}
+    
+    return {
+        "normalized": normalized,
+        "standardize_enabled": enabled
+    }
 
 
-# async def kcr_step(state: CodingState) -> Dict[str, Any]:
-#     cards: Dict[str, str] = {}
-#     for n in state.get("normalized") or []:
-#         key = str(n.get("normalized") or n.get("raw") or "").strip()
-#         if not key:
-#             continue
-#         cards[key] = await pipeline_llm.knowledge_card(state["ehr_text"], key)
-#     return {"knowledge_cards": cards}
 async def kcr_step(state: CodingState) -> Dict[str, Any]:
+    """Generate knowledge cards for entities."""
     keys: list[str] = []
-    for n in state.get("normalized") or []:
+    for n in state.get("normalized", []):
         key = str(n.get("normalized") or n.get("raw") or "").strip()
         if key:
             keys.append(key)
+    
     unique = list(dict.fromkeys(keys))
     if not unique:
         return {"knowledge_cards": {}}
+    
     cards = await pipeline_llm.knowledge_cards_batch(state["ehr_text"], unique)
-    print(f"cards: {cards}")
     return {"knowledge_cards": cards}
 
 
 async def retrieve_step(state: CodingState) -> Dict[str, Any]:
-    cands = await icd_retrieval.retrieve_candidates(state, max_total=12)
-    return {"candidates": cands}
+    """Retrieve ICD candidate codes."""
+    candidates = await icd_retrieval.retrieve_candidates(state, max_total=12)
+    return {"candidates": candidates}
 
 
 _FINE_RANKERS = {
@@ -84,34 +97,46 @@ _FINE_RANKERS = {
 
 
 async def _call_ranker(role: str, ehr: str, candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Call a specific ranker function."""
     ranker = getattr(pipeline_llm, f"{role}_rank")
     result = ranker(ehr, candidates)
+    
     while inspect.isawaitable(result):
         result = await result
+    
     return list(result or [])
 
 
-def _fine_rank_config() -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+def _get_fine_rank_config() -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    """Get fine-ranking configuration from settings."""
     s = get_settings()
     mode = str(getattr(s, "fine_rank_mode", "independent_parallel"))
     enabled = tuple(getattr(s, "fine_rank_agents_list", ("expert", "clinician", "outpatient")))
+    
     if bool(getattr(s, "fast_mode", False)):
         enabled = tuple(role for role in enabled if role != "outpatient")
+    
     configured_order = tuple(getattr(s, "fine_rank_order_list", enabled))
     order = tuple(role for role in configured_order if role in enabled)
+    
     return mode, enabled, order
 
 
 async def _run_fine_rank_plan(state: CodingState) -> Dict[str, List[Dict[str, Any]]]:
-    mode, enabled, order = _fine_rank_config()
+    """Execute fine-ranking plan based on configuration."""
+    mode, enabled, order = _get_fine_rank_config()
     ehr = state["ehr_text"]
-    candidates = state.get("candidates") or []
+    candidates = state.get("candidates", [])
     results: Dict[str, List[Dict[str, Any]]] = {role: [] for role in _FINE_RANKERS}
+    
     recorder = get_recorder()
-    recorder.record(
-        "fine.plan",
-        {"mode": mode, "enabled": list(enabled), "order": list(order), "candidates": list(candidates)},
-    )
+    recorder.record("fine.plan", {
+        "mode": mode,
+        "enabled": list(enabled),
+        "order": list(order),
+        "candidates": list(candidates)
+    })
+    
     started = time.perf_counter()
 
     if mode == "independent_parallel":
@@ -120,30 +145,35 @@ async def _run_fine_rank_plan(state: CodingState) -> Dict[str, List[Dict[str, An
             for role in enabled
         }
         state["_fine_rank_tasks"] = tasks
+        
         if tasks:
             values = await asyncio.gather(*tasks.values())
             for role, value in zip(tasks, values):
                 results[role] = value
+                
     elif mode == "independent_serial":
         for role in order:
             results[role] = await _call_ranker(role, ehr, candidates)
+            
     elif mode == "cascade":
         current = candidates
         for role in order:
             results[role] = await _call_ranker(role, ehr, current)
             current = results[role]
     else:
-        raise ValueError(f"未知精排模式: {mode}")
+        raise ValueError(f"Unknown fine-ranking mode: {mode}")
 
     state["_fine_rank_results"] = results
-    recorder.record(
-        "fine.output",
-        {"results": {role: list(rows) for role, rows in results.items()}, "duration_ms": round((time.perf_counter() - started) * 1000, 3)},
-    )
+    recorder.record("fine.output", {
+        "results": {role: list(rows) for role, rows in results.items()},
+        "duration_ms": round((time.perf_counter() - started) * 1000, 3)
+    })
+    
     return results
 
 
 def _ensure_fine_rank_plan(state: CodingState) -> asyncio.Task:
+    """Ensure fine-ranking plan is initialized."""
     task = state.get("_fine_rank_plan_task")
     if task is None:
         task = asyncio.create_task(_run_fine_rank_plan(state))
@@ -152,30 +182,31 @@ def _ensure_fine_rank_plan(state: CodingState) -> asyncio.Task:
 
 
 async def _fine_rank_step(state: CodingState, role: str) -> List[Dict[str, Any]]:
+    """Get fine-ranking results for a specific role."""
     results = await _ensure_fine_rank_plan(state)
-    return results.get(role) or []
+    return results.get(role, [])
 
 
 async def expert_step(state: CodingState) -> Dict[str, Any]:
-    """固定 expert 槽位：初始化配置驱动的精排计划并返回 expert 结果。"""
+    """Expert coder perspective ranking."""
     return {"expert_rank": await _fine_rank_step(state, "expert")}
 
 
 async def clinician_step(state: CodingState) -> Dict[str, Any]:
-    """固定 clinician 槽位：返回计划缓存结果；禁用时为空列表。"""
+    """Clinical physician perspective ranking."""
     return {"clinician_rank": await _fine_rank_step(state, "clinician")}
 
 
 async def outpatient_step(state: CodingState) -> Dict[str, Any]:
-    """固定 outpatient 槽位：返回计划缓存结果；禁用/fast mode 时为空列表。"""
+    """Outpatient physician perspective ranking."""
     return {"outpatient_rank": await _fine_rank_step(state, "outpatient")}
 
 
 async def coordinator_step(state: CodingState, *, fast_mode: bool) -> Dict[str, Any]:
-    """编码协调员：综合三个视角的排序结果，给出最终ICD编码。"""
-    expert = state.get("expert_rank") or []
-    clinician = state.get("clinician_rank") or []
-    outpatient = state.get("outpatient_rank") or []
+    """Coordinator: synthesize multi-perspective rankings into final ICD codes."""
+    expert = state.get("expert_rank", [])
+    clinician = state.get("clinician_rank", [])
+    outpatient = state.get("outpatient_rank", [])
 
     started = time.perf_counter()
     res = await pipeline_llm.coordinator_codes(
@@ -184,15 +215,18 @@ async def coordinator_step(state: CodingState, *, fast_mode: bool) -> Dict[str, 
         clinician_rank=clinician,
         outpatient_rank=outpatient,
     )
-    get_recorder().record(
-        "coordinator.output",
-        {
-            "inputs": {"expert": list(expert), "clinician": list(clinician), "outpatient": list(outpatient)},
-            "codes": list(res.get("codes") or []),
-            "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+    
+    get_recorder().record("coordinator.output", {
+        "inputs": {
+            "expert": list(expert),
+            "clinician": list(clinician),
+            "outpatient": list(outpatient)
         },
-    )
+        "codes": list(res.get("codes", [])),
+        "duration_ms": round((time.perf_counter() - started) * 1000, 3)
+    })
+    
     return {
-        "final_codes": res.get("codes") or [],
+        "final_codes": res.get("codes", []),
         "coordinator_explanation": "",
     }

@@ -1,3 +1,4 @@
+"""Main FastAPI application entry point."""
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
@@ -13,11 +14,12 @@ from app.db.database import SessionLocal, init_db
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    """Application lifespan manager: initialize database and default session."""
     init_db()
     db = SessionLocal()
     try:
         if not crud.list_sessions(db):
-            crud.create_session(db, "欢迎会话")
+            crud.create_session(db, "Welcome Session")
     finally:
         db.close()
     yield
@@ -29,7 +31,7 @@ origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
 app = FastAPI(
     title="Medical EHR ICD Pipeline API",
     version="1.0.0",
-    description="中文 EHR：NER+RR 实体拆分 → ICD-10 自动编码",
+    description="Chinese EHR: NER+RR entity extraction → ICD-10 automatic coding",
     lifespan=lifespan,
 )
 
@@ -41,8 +43,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 @app.get("/")
 def root() -> dict[str, str]:
+    """API root endpoint with navigation links."""
     return {
         "service": "medical_ehr_icd",
         "health": "/api/health",

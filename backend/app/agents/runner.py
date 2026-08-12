@@ -1,3 +1,4 @@
+"""ICD coding pipeline runner with SSE streaming."""
 from __future__ import annotations
 
 import asyncio
@@ -8,8 +9,9 @@ from typing import Any, AsyncGenerator, Callable, Dict, List, Tuple
 from app.agents import nodes
 from app.core.config import get_settings
 from app.core.logger import get_logger
-from app.services import icd_retrieval, pipeline_llm
-from app.services.pipeline_trace import PipelineTrace
+from app.services import llm as pipeline_llm
+from app.services.icd import icd_retrieval
+from app.services.utils.pipeline_trace import PipelineTrace
 
 logger = get_logger("runner")
 
@@ -25,41 +27,46 @@ STEP_SPECS: List[Tuple[str, str, Callable[..., Any]]] = [
 ]
 
 
-def _normalize_final_codes(raw: List[Dict[str, Any]], fallback_pool: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _normalize_final_codes(
+    raw: List[Dict[str, Any]], 
+    fallback_pool: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Normalize and validate final ICD codes from coordinator output."""
     out: List[Dict[str, Any]] = []
+    
     for c in raw:
         code = str(c.get("code", "")).strip()
         if not code:
             continue
+        
         try:
-            conf = float(c.get("confidence", 0.6))
+            conf = max(0.0, min(1.0, float(c.get("confidence", 0.6))))
         except (TypeError, ValueError):
             conf = 0.6
-        conf = max(0.0, min(1.0, conf))
-        out.append(
-            {
-                "code": code,
-                "name": str(c.get("name", "")).strip() or code,
-                "confidence": conf,
-                "reason": str(c.get("reason", "")).strip() or "模型输出",
-            },
-        )
+        
+        out.append({
+            "code": code,
+            "name": str(c.get("name", "")).strip() or code,
+            "confidence": conf,
+            "reason": str(c.get("reason", "")).strip() or "Model output",
+        })
+    
     if not out and fallback_pool:
         for x in fallback_pool[:3]:
-            out.append(
-                {
-                    "code": str(x.get("code", "")),
-                    "name": str(x.get("name", "")),
-                    "confidence": float(x.get("score", 0.4)),
-                    "reason": "检索候选回退",
-                },
-            )
+            out.append({
+                "code": str(x.get("code", "")),
+                "name": str(x.get("name", "")),
+                "confidence": float(x.get("score", 0.4)),
+                "reason": "Retrieval fallback",
+            })
+    
     return out
 
 
-def _trace_entities(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Trace 仅保留便于人工查看的实体字段，不暴露内部 source 等实现字段。"""
+def _filter_entity_fields(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Filter entity fields for trace output."""
     rows: List[Dict[str, Any]] = []
+    
     for item in items:
         row: Dict[str, Any] = {}
         for key in ("raw", "normalized", "type", "start", "end"):
@@ -67,44 +74,47 @@ def _trace_entities(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 row[key] = item[key]
         if row:
             rows.append(row)
+    
     return rows
 
 
-def _trace_stage_payload(key: str, state: nodes.CodingState) -> Dict[str, Any]:
+def _build_trace_payload(key: str, state: nodes.CodingState) -> Dict[str, Any]:
+    """Build trace payload for a specific pipeline stage."""
     if key == "ner":
-        raw_result = state.get("ner_result") or {}
-        negated = raw_result.get("negated_entities") or []
+        raw_result = state.get("ner_result", {})
+        negated = raw_result.get("negated_entities", [])
         return {
-            "entities": _trace_entities(state.get("entities") or []),
+            "entities": _filter_entity_fields(state.get("entities", [])),
             "negated_entities": [
-                {"raw": str(item.get("raw") or ""), "context": str(item.get("context") or "")}
+                {"raw": str(item.get("raw", "")), "context": str(item.get("context", ""))}
                 for item in negated
                 if isinstance(item, dict)
             ],
         }
+    
     if key == "standardize":
         enabled = bool(state.get("standardize_enabled", False))
         if not enabled:
             return {"enabled": False}
         return {
             "enabled": True,
-            "input_entities": _trace_entities(state.get("entities") or []),
-            "output_entities": _trace_entities(state.get("normalized") or []),
+            "input_entities": _filter_entity_fields(state.get("entities", [])),
+            "output_entities": _filter_entity_fields(state.get("normalized", [])),
         }
+    
     if key == "kcr":
-        cards = dict(state.get("knowledge_cards") or {})
-        entity_keys = list(
-            dict.fromkeys(
-                str(item.get("normalized") or item.get("raw") or "").strip()
-                for item in state.get("normalized") or []
-                if str(item.get("normalized") or item.get("raw") or "").strip()
-            )
-        )
+        cards = dict(state.get("knowledge_cards", {}))
+        entity_keys = list(dict.fromkeys(
+            str(item.get("normalized") or item.get("raw") or "").strip()
+            for item in state.get("normalized", [])
+            if str(item.get("normalized") or item.get("raw") or "").strip()
+        ))
         return {
             "entity_keys": entity_keys,
-            "ehr_context_chars": min(len(state.get("ehr_text") or ""), 1200),
+            "ehr_context_chars": min(len(state.get("ehr_text", "")), 1200),
             "cards": cards,
         }
+    
     if key == "retrieve":
         queries = icd_retrieval.build_weighted_queries(
             state,
@@ -112,19 +122,24 @@ def _trace_stage_payload(key: str, state: nodes.CodingState) -> Dict[str, Any]:
         )
         return {
             "csv_queries": [{"text": text, "weight": round(weight, 2)} for text, weight in queries],
-            "candidates": list(state.get("candidates") or []),
+            "candidates": list(state.get("candidates", [])),
         }
+    
     return {}
 
 
-def _trace_ranking_payload(
-    state: nodes.CodingState, result: List[Dict[str, Any]]
+def _build_ranking_trace(
+    state: nodes.CodingState, 
+    result: List[Dict[str, Any]]
 ) -> Dict[str, Any]:
+    """Build ranking trace with all perspective results."""
     rankings: Dict[str, List[Dict[str, Any]]] = {}
+    
     for role in ("expert", "clinician", "outpatient"):
         key = f"{role}_rank"
         if key in state:
-            rankings[role] = list(state.get(key) or [])
+            rankings[role] = list(state.get(key, []))
+    
     return {
         "rankings": rankings,
         "result": list(result),
@@ -175,10 +190,6 @@ async def run_icd_pipeline(ehr_text: str) -> AsyncGenerator[Dict[str, Any], None
                 yield {"event": "done", "data": "{}"}
                 return
             step_elapsed = time.perf_counter() - step_t0
-            print(
-                f"[timing] stage={key} node={sse_node} elapsed={step_elapsed:.3f}s",
-                flush=True,
-            )
             logger.info(
                 "[timing] stage=%s node=%s elapsed=%.3fs",
                 key,
@@ -209,10 +220,6 @@ async def run_icd_pipeline(ehr_text: str) -> AsyncGenerator[Dict[str, Any], None
             yield {"event": "done", "data": "{}"}
             return
         step_elapsed = time.perf_counter() - step_t0
-        print(
-            f"[timing] stage={key} node={sse_node} elapsed={step_elapsed:.3f}s",
-            flush=True,
-        )
         logger.info(
             "[timing] stage=%s node=%s elapsed=%.3fs",
             key,

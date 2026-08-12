@@ -13,7 +13,7 @@ from modelscope.utils.constant import Tasks
 
 _PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR_NAME = "nlp_raner_named-entity-recognition_chinese-base-cmeee"
-MODEL_ROOT_DIR = "model"
+MODEL_ROOT_DIR = r"E:\Agent\model"
 MAX_SEGMENT_CHARS = 240
 _STRONG_BREAK_CHARS = set("。！？；;.!?\n")
 _WEAK_BREAK_CHARS = set("，、, ")

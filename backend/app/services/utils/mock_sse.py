@@ -7,7 +7,7 @@ import re
 from typing import Any, AsyncGenerator, Dict, List
 
 from app.schemas.chat import ChatStreamRequest
-from app.services import icd_catalog
+from app.services.icd import icd_catalog
 
 
 def _derive_mock_entities(ehr: str) -> List[Dict[str, str]]:

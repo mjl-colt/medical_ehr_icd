@@ -7,9 +7,9 @@ import time
 from typing import Any, Dict, List, Mapping, Tuple
 
 from app.core.logger import get_logger
-from app.services import icd_catalog
-from app.services.ablation_metrics import get_recorder
-from app.services.icd_rag_prepare import strip_markdown_to_plain
+from app.services.icd import icd_catalog
+from app.services.ablation.ablation_metrics import get_recorder
+from app.services.icd.icd_rag_prepare import strip_markdown_to_plain
 
 logger = get_logger("icd_retrieval")
 
@@ -316,7 +316,7 @@ def merge_group_results(
 
 
 def _get_rag_engine():
-    from app.services import icd_rag_engine
+    from app.services.icd import icd_rag_engine
 
     return icd_rag_engine
 
@@ -474,7 +474,7 @@ async def retrieve_candidates(
         return output
 
     try:
-        from app.services import pipeline_llm as _pll  # noqa: PLC0415
+        from app.services import llm as _pll
     except ImportError:
         logger.warning("无法导入pipeline_llm，跳过粗排")
         merged.sort(key=lambda x: -float(x.get("score", 0.0)))

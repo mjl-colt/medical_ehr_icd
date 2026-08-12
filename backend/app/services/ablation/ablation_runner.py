@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Sequence
 
-from app.services.ablation_metrics import experiment_recorder, summarize_samples
+from app.services.ablation.ablation_metrics import experiment_recorder, summarize_samples
 
 
 _BACKEND_ROOT = Path(__file__).resolve().parents[2]
@@ -210,7 +210,7 @@ def _prompt_hashes() -> Dict[str, str]:
 
 
 def _asset_hashes() -> Dict[str, str]:
-    from app.services import icd_catalog, icd_rag_engine
+    from app.services.icd import icd_catalog, icd_rag_engine
 
     return {
         "icd_csv_sha256": file_sha256(icd_catalog.icd_csv_path()),

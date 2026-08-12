@@ -1,7 +1,17 @@
 # Private environment files and credentials
 .env
-.env.*
+.env.local
+.env.*.local
+.env.development
+.env.production
 !.env.example
+
+# Sensitive configuration files
+backend/.env
+backend/.env.local
+backend/.env.*.local
+config/secrets.json
+config/credentials.json
 
 # Local model weights (share separately)
 models/

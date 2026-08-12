@@ -11,7 +11,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from psycopg import errors as pg_errors
 
 from app.core.config import get_settings
-from app.services.db_pgvector import connect_pg
+from app.services.knowledge.db_pgvector import connect_pg
 
 logger = logging.getLogger(__name__)
 _RERANK_UNAVAILABLE_REASON: Optional[str] = None
@@ -466,10 +466,6 @@ def search_chunks_hybrid_candidates(
         limit=max(candidate_top_k, final_top_k),
     )
     retrieval_elapsed = time.perf_counter() - retrieval_t0
-    print(
-        f"[timing] krc.search.retrieval query={query_text!r} vector_hits={len(vector_hits)} bm25_hits={len(bm25_hits)} fused_hits={len(fused)} elapsed={retrieval_elapsed:.3f}s",
-        flush=True,
-    )
     return fused
 
 
@@ -514,10 +510,6 @@ def search_chunks_hybrid(
         limit=max(candidate_top_k, final_top_k),
     )
     retrieval_elapsed = time.perf_counter() - retrieval_t0
-    print(
-        f"[timing] krc.search.retrieval query={query_text!r} vector_hits={len(vector_hits)} bm25_hits={len(bm25_hits)} fused_hits={len(fused)} elapsed={retrieval_elapsed:.3f}s",
-        flush=True,
-    )
     if rerank_enabled:
         rerank_t0 = time.perf_counter()
         ranked = rerank_hits(
@@ -528,26 +520,9 @@ def search_chunks_hybrid(
             batch_size=rerank_batch_size,
         )
         rerank_elapsed = time.perf_counter() - rerank_t0
-        print(
-            f"[timing] krc.search.rerank query={query_text!r} input_hits={len(fused)} output_hits={len(ranked)} elapsed={rerank_elapsed:.3f}s",
-            flush=True,
-        )
         if ranked:
-            print(
-                f"[timing] krc.search.total query={query_text!r} elapsed={time.perf_counter() - total_t0:.3f}s",
-                flush=True,
-            )
             return ranked
-    else:
-        print(
-            f"[timing] krc.search.rerank query={query_text!r} enabled=false elapsed=0.000s",
-            flush=True,
-        )
     result = fused[:final_top_k]
-    print(
-        f"[timing] krc.search.total query={query_text!r} elapsed={time.perf_counter() - total_t0:.3f}s",
-        flush=True,
-    )
     return result
 
 

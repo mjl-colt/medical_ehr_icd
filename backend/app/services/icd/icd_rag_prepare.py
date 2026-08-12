@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
-from app.services import icd_catalog
+from app.services.icd import icd_catalog
 
 _BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
