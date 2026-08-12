@@ -184,7 +184,7 @@ ss -lntp | grep 8001
 ```json
 {
   "enable_rr": false,
-  "enable_llm_standardization": false,
+  "enable_llm_standardization": true,
   "output_types": ["dis", "dru"]
 }
 ```
@@ -192,7 +192,7 @@ ss -lntp | grep 8001
 - `output_types=["dis", "dru"]`：控制输出的实体 `type`
 - `enable_rr=false`：只输出 `NER` 结果，不调用 `RR`
 - `enable_rr=true`：对疾病实体继续执行 `RR`
-- `enable_llm_standardization=true`：后端调用 LLM 对 NER 实体标准化；默认 `false`，此时不调用 LLM，直接以实体 `raw` 作为 `normalized`
+- `enable_llm_standardization=true`：后端调用 LLM 结合完整 EHR、NER 实体和否定候选进行标准化；默认开启。设为 `false` 时不调用 LLM，直接以实体 `raw` 作为 `normalized`
 - 修改配置后，新请求会直接生效
 
 ### NER 映射

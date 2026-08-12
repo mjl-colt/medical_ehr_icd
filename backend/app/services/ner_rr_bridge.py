@@ -39,16 +39,16 @@ def _ensure_ner_rr_path() -> None:
 
 
 def is_llm_standardization_enabled() -> bool:
-    """读取本地 NER 配置；配置缺失或格式异常时默认关闭 LLM 标准化。"""
+    """读取本地 NER 配置；配置缺失或格式异常时默认启用 LLM 标准化。"""
     config_path = _NER_RR_DIR / "ner_config.json"
     try:
         with config_path.open("r", encoding="utf-8") as file:
             config = json.load(file)
     except (OSError, json.JSONDecodeError):
-        return False
+        return True
     if not isinstance(config, dict):
-        return False
-    return bool(config.get("enable_llm_standardization", False))
+        return True
+    return bool(config.get("enable_llm_standardization", True))
 
 
 def split_normalized_segments(normalized_result: str, rr_list: List[Any]) -> List[str]:

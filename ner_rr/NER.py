@@ -107,7 +107,7 @@ def load_runtime_config() -> dict[str, Any]:
     default_config: dict[str, Any] = {
         "output_types": [],
         "enable_rr": True,
-        "enable_llm_standardization": False,
+        "enable_llm_standardization": True,
         "rr_types": ["dis", "sym", "dru", "pro"],
     }
     if not os.path.isfile(_CONFIG_PATH):
@@ -134,7 +134,7 @@ def load_runtime_config() -> dict[str, Any]:
         normalized_rr_types = ["dis", "sym", "dru", "pro"]
 
     enable_rr = raw.get("enable_rr", True)
-    enable_llm_standardization = raw.get("enable_llm_standardization", False)
+    enable_llm_standardization = raw.get("enable_llm_standardization", True)
     return {
         "output_types": normalized_types,
         "enable_rr": bool(enable_rr),
@@ -403,10 +403,10 @@ def _is_negated_by_context(text: str, item: dict[str, Any]) -> bool:
 
 def filter_negated_entities_with_details(
     text: str, entities: list[dict[str, Any]]
-) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """删除否定实体，并返回供 Trace 使用的简要明细。"""
     kept: list[dict[str, Any]] = []
-    negated: list[dict[str, str]] = []
+    negated: list[dict[str, Any]] = []
     for item in entities:
         raw = str(item.get("span") or item.get("raw") or "").strip()
         if _is_negated_raw(raw) or _is_negated_by_context(text, item):
@@ -416,7 +416,13 @@ def filter_negated_entities_with_details(
                 context = text[_last_negation_boundary(text, start):end].strip()
             else:
                 context = raw
-            negated.append({"raw": raw, "context": context})
+            negated.append(
+                {
+                    "raw": raw,
+                    "context": context,
+                    "type": str(item.get("type") or "").strip().lower(),
+                }
+            )
             continue
         kept.append(item)
     return kept, negated

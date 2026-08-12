@@ -89,45 +89,132 @@ async def llm_json_from_user_prompt(user_prompt: str, *, temperature: float = 0.
             return []
 
 
-def normalized_entities_from_map(
-    entities: List[Dict[str, Any]], norm_map: Dict[str, str] | None = None
-) -> List[Dict[str, Any]]:
-    """统一构造标准化结果；未提供映射时保留 NER 原词。"""
-    out: List[Dict[str, Any]] = []
-    for e in entities:
-        raw = e["raw"]
-        norm = norm_map.get(raw, raw) if norm_map else raw
-        row: Dict[str, Any] = {
-            "raw": raw,
-            "normalized": norm or raw,
-            "type": str(e.get("type", "disease")),
+def _standardization_rows(data: Any) -> List[Dict[str, Any]]:
+    if isinstance(data, dict):
+        rows = data.get("entities") or []
+    elif isinstance(data, list):
+        rows = data
+    else:
+        rows = []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def _as_keep(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() not in {"false", "0", "no", "否"}
+    return bool(value)
+
+
+def _standardized_entity(
+    item: Dict[str, Any], original_by_raw: Dict[str, Dict[str, Any]]
+) -> Dict[str, Any] | None:
+    raw = str(item.get("raw") or "").strip()
+    original = original_by_raw.get(raw)
+    if not original:
+        return None
+    # raw/type 均以输入候选为准，避免 LLM 意外改写候选身份或新增实体。
+    entity_type = str(original.get("type") or "").strip().lower()
+    if entity_type not in {"dis", "sym"}:
+        return None
+    keep = _as_keep(item.get("keep", True))
+    row: Dict[str, Any] = {
+        "raw": raw,
+        "normalized": str(item.get("normalized") or "").strip() if keep else "",
+        "type": entity_type,
+        "keep": keep,
+    }
+    for key in ("source", "start", "end", "section"):
+        if key in original:
+            row[key] = original[key]
+    return row
+
+
+def _passthrough_standardized_entities(entities: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return [
+        {
+            **{
+                key: item[key]
+                for key in ("raw", "type", "source", "start", "end", "section")
+                if key in item
+            },
+            "normalized": str(item.get("raw") or "").strip(),
+            "keep": True,
         }
-        for k in ("source", "start", "end", "section"):
-            if k in e:
-                row[k] = e[k]
-        out.append(row)
-    return out
+        for item in entities
+        if str(item.get("raw") or "").strip()
+    ]
+
+
+def _standardization_candidates(
+    entities: List[Dict[str, Any]], negated_entities: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """合并普通与待复核否定候选，供同一次 LLM 判断使用。"""
+    candidates: List[Dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in [*entities, *negated_entities]:
+        if not isinstance(item, dict):
+            continue
+        raw = str(item.get("raw") or item.get("span") or "").strip()
+        entity_type = str(item.get("type") or "").strip().lower()
+        if not raw or entity_type not in {"dis", "sym"}:
+            continue
+        key = (raw, entity_type)
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(item)
+    return candidates
 
 
 async def standardize_entities(
-    entities: List[Dict[str, Any]], *, enable_llm: bool = False
+    ehr: str,
+    entities: List[Dict[str, Any]],
+    negated_entities: List[Dict[str, Any]],
+    *,
+    enable_llm: bool = True,
 ) -> List[Dict[str, Any]]:
-    if not entities:
+    """返回完整标准化判断；调用方仅将 keep=true 的 normalized 传给下游。"""
+    if not entities and not negated_entities:
         return []
     if not enable_llm:
-        return normalized_entities_from_map(entities)
+        return _passthrough_standardized_entities(entities)
 
-    prompt = prompts.STANDARDIZE_V1.format(entities_json=json.dumps(entities, ensure_ascii=False)[:8000])
+    candidates = _standardization_candidates(entities, negated_entities)
+
+    prompt = prompts.STANDARDIZE_V1.format(
+        ehr=ehr[:12000],
+        entities_json=json.dumps(candidates, ensure_ascii=False)[:8000],
+        negated_entities_json=json.dumps(negated_entities, ensure_ascii=False)[:4000],
+    )
     data = await llm_json_from_user_prompt(prompt)
-    if not isinstance(data, list):
-        norm_map = {}
-    else:
-        norm_map = {
-            str(x.get("raw", "")): str(x.get("normalized", "")).strip()
-            for x in data
-            if isinstance(x, dict)
-        }
-    return normalized_entities_from_map(entities, norm_map)
+    rows = _standardization_rows(data)
+    if not rows:
+        return _passthrough_standardized_entities(entities)
+
+    original_by_raw = {
+        str(item.get("raw") or "").strip(): item
+        for item in candidates
+        if str(item.get("raw") or "").strip()
+    }
+    output: List[Dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in rows:
+        standardized = _standardized_entity(item, original_by_raw)
+        if standardized is None:
+            continue
+        key = (str(standardized["raw"]).lower(), str(standardized["type"]))
+        if key not in seen:
+            seen.add(key)
+            output.append(standardized)
+    if not output:
+        return _passthrough_standardized_entities(entities)
+
+    returned_raw = {str(item.get("raw") or "").strip() for item in output}
+    for item in entities:
+        raw = str(item.get("raw") or "").strip()
+        if raw and raw not in returned_raw:
+            output.extend(_passthrough_standardized_entities([item]))
+    return output
 
 
 # async def knowledge_card(ehr: str, entity: str) -> str:
