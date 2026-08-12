@@ -2,7 +2,6 @@
 .env
 .env.*
 !.env.example
-!frontend/.env.development
 
 # Local model weights (share separately)
 models/
@@ -24,7 +23,6 @@ venv/
 
 # Frontend dependencies and build output
 node_modules/
-frontend/dist/
 
 # Local databases, logs, and temporary files
 *.db
@@ -40,8 +38,6 @@ backend/logs/
 CLAUDE.md
 .codegraph/
 
-# Local docs and mock data
-docs/
 
 # Editor and OS files
 .vscode/

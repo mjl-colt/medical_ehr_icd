@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import contextlib
-import io
 import json
 import os
 import sys
 from typing import Any
 
-from NRE import extract_entities_with_negated, json_default, load_runtime_config
+from NRE import extract_entities_with_negated, json_default
 
 for _k in (
     "HTTP_PROXY",
@@ -23,12 +21,6 @@ for _k in (
 _PKG = os.path.dirname(os.path.abspath(__file__))
 if _PKG not in sys.path:
     sys.path.insert(0, _PKG)
-
-import rr_segmentation as rs
-
-
-def build_rr_payload(entities: list[dict[str, Any]]) -> dict[str, Any]:
-    return {"data": {"output": entities}}
 
 
 def _format_output_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -50,32 +42,12 @@ def extract_medical_entities(text: str) -> dict[str, Any]:
     if not clean_text:
         raise ValueError("输入不能为空，请重新输入。")
 
-    config = load_runtime_config()
-    enable_rr = bool(config.get("enable_rr", True))
-    # 否定实体已由 NRE.extract_entities() 依据原文和偏移统一过滤。
     ner_items, negated_entities = extract_entities_with_negated(clean_text)
-
-    rr_items: list[dict[str, Any]] = []
-    rr_types = config.get("rr_types") or ["dis", "sym", "dru", "pro"]
-    if enable_rr:
-        with contextlib.redirect_stderr(io.StringIO()):
-            rr_items = rs.process_api_payload_rr(
-                build_rr_payload(ner_items),
-                rr_types=rr_types,
-                sleep_s=0.0,
-            )
-
     ner_items = _format_output_rows(ner_items)
-    rr_items = _format_output_rows(rr_items)
 
     return {
         "entity_count": len(ner_items),
-        "dis_count": len(rr_items),
-        "rr_count": len(rr_items),
-        "enable_rr": enable_rr,
-        "rr_types": list(rr_types),
         "ner_items": ner_items,
-        "rr_items": rr_items,
         "negated_entities": negated_entities,
     }
 
@@ -83,7 +55,7 @@ def extract_medical_entities(text: str) -> dict[str, Any]:
 def main() -> None:
     os.chdir(_PKG)
     print(
-        "EHR 医学实体抽取与疾病 RR 细分已启动。输入一段文本后按回车执行，按 Ctrl+C 或 Ctrl+Z 回车结束。"
+        "EHR 医学实体抽取已启动。输入一段文本后按回车执行，按 Ctrl+C 或 Ctrl+Z 回车结束。"
     )
     separator = "=" * 60
     needs_separator = False

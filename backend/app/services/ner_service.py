@@ -1,4 +1,4 @@
-"""医学实体抽取：优先 ner_rr（NER+RR），否则 LLM + 规则 + 可选 HF。"""
+"""医学实体抽取：优先 ner_rr（NER），否则 LLM + 规则 + 可选 HF。"""
 from __future__ import annotations
 
 from typing import Any, Dict, List, Tuple
@@ -69,7 +69,7 @@ def merge_entities(
 
 
 async def extract_entities_full(ehr: str) -> List[Dict[str, Any]]:
-    """仅返回供 ICD 流水线使用的实体列表（RR 拆分后去重）。"""
+    """仅返回供 ICD 流水线使用的实体列表（去重后）。"""
     _, pipeline, _ = await extract_entities_with_display(ehr)
     return pipeline
 
@@ -78,8 +78,8 @@ async def extract_entities_with_display(
     ehr: str,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], dict[str, Any] | None]:
     """
-    返回 (entity_display, pipeline_entities, ner_rr_raw)。
-    entity_display 含原始 mention 与 RR 子片段；pipeline_entities 供后续 ICD 步骤。
+    返回 (entity_display, pipeline_entities, ner_raw)。
+    entity_display 供展示用实体；pipeline_entities 供后续 ICD 步骤。
     """
     settings = get_settings()
     if settings.ner_use_local_rr:

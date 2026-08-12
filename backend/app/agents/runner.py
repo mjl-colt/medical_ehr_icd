@@ -72,7 +72,7 @@ def _trace_entities(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 def _trace_stage_payload(key: str, state: nodes.CodingState) -> Dict[str, Any]:
     if key == "ner":
-        raw_result = state.get("ner_rr_result") or {}
+        raw_result = state.get("ner_result") or {}
         negated = raw_result.get("negated_entities") or []
         return {
             "entities": _trace_entities(state.get("entities") or []),

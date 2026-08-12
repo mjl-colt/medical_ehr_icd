@@ -1,8 +1,9 @@
 {
-  "enable_rr": false,
   "enable_llm_standardization": false,
-  "rr_types": ["dis", "sym", "dru", "pro"],
-  "output_types": ["dis", "sym"],
+  "output_types": [
+    "dis",
+    "sym"
+  ],
   "type_reference": {
     "bod": "body",
     "dep": "department",
@@ -16,9 +17,23 @@
   },
   "common_presets": {
     "all_types": [],
-    "only_dis": ["dis"],
-    "dis_and_sym": ["dis", "sym"],
-    "dis_and_dru": ["dis", "dru"],
-    "main_clinical_types": ["dis", "sym", "dru", "pro", "ite"]
+    "only_dis": [
+      "dis"
+    ],
+    "dis_and_sym": [
+      "dis",
+      "sym"
+    ],
+    "dis_and_dru": [
+      "dis",
+      "dru"
+    ],
+    "main_clinical_types": [
+      "dis",
+      "sym",
+      "dru",
+      "pro",
+      "ite"
+    ]
   }
 }

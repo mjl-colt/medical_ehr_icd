@@ -112,9 +112,7 @@ def json_default(obj: Any):
 def load_runtime_config() -> dict[str, Any]:
     default_config: dict[str, Any] = {
         "output_types": [],
-        "enable_rr": True,
         "enable_llm_standardization": False,
-        "rr_types": ["dis", "sym", "dru", "pro"],
     }
     if not os.path.isfile(_CONFIG_PATH):
         return default_config
@@ -130,24 +128,11 @@ def load_runtime_config() -> dict[str, Any]:
         str(item).strip().lower() for item in output_types if str(item).strip()
     ]
 
-    rr_types = raw.get("rr_types", ["dis", "sym", "dru", "pro"])
-    if not isinstance(rr_types, list):
-        rr_types = ["dis", "sym", "dru", "pro"]
-    normalized_rr_types = [
-        str(item).strip().lower() for item in rr_types if str(item).strip()
-    ]
-    if not normalized_rr_types:
-        normalized_rr_types = ["dis", "sym", "dru", "pro"]
-
-    enable_rr = raw.get("enable_rr", True)
     enable_llm_standardization = raw.get("enable_llm_standardization", False)
     return {
         "output_types": normalized_types,
-        "enable_rr": bool(enable_rr),
         "enable_llm_standardization": bool(enable_llm_standardization),
-        "rr_types": normalized_rr_types,
     }
-
 
 def load_entity_mappings() -> list[dict[str, Any]]:
     """读取 NER 纠错/缩写映射；缺失时视为未配置。"""

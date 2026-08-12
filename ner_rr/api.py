@@ -13,7 +13,7 @@ from test import extract_medical_entities
 
 
 class ExtractRequest(BaseModel):
-    text: str = Field(..., description="待处理的中文医疗文本")
+    text: str = Field(..., description="待处理的中文医学文本")
 
 
 class HealthResponse(BaseModel):
@@ -21,9 +21,9 @@ class HealthResponse(BaseModel):
 
 
 app = FastAPI(
-    title="EHR NER and Disease RR API",
+    title="EHR NER API",
     version="1.0.0",
-    description="对中文 EHR 文本执行医学实体抽取，并对疾病实体做 RR 细分。",
+    description="对中文 EHR 文本执行医学实体抽取。",
 )
 
 

@@ -17,7 +17,7 @@ class ExtractRequest(BaseModel):
 
 @router.post("/extract")
 async def extract_entities(payload: ExtractRequest) -> dict[str, Any]:
-    """NER + RR ???????????????????"""
+    """NER ???????????????????"""
     text = (payload.text or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="??????")
@@ -33,5 +33,5 @@ async def extract_entities(payload: ExtractRequest) -> dict[str, Any]:
         "entity_display": display,
         "pipeline_entities": pipeline,
         "pipeline_entity_count": len(pipeline),
-        "ner_rr_result": raw,
+        "ner_result": raw,
     }

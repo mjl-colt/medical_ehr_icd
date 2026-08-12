@@ -1,4 +1,4 @@
-"""?? ner_rr?api_nre_dis_rr??NER + RR ?????? ## / # ???????"""
+"""ner_rr 桥接：调用 ner_rr 模块做 NER 实体抽取，转为展示与管线实体。"""
 from __future__ import annotations
 
 import asyncio
@@ -13,7 +13,7 @@ from app.core.config import get_settings
 
 _NER_RR_DIR = Path(__file__).resolve().parents[3] / "ner_rr"
 
-# ???? ? ????????????? UI ???
+# 实体类型 -> 展示用英文标签
 ENTITY_TYPE_LABELS: dict[str, str] = {
     "dis": "disease",
     "sym": "symptom",
@@ -55,41 +55,6 @@ def is_llm_standardization_enabled() -> bool:
     return bool(config.get("enable_llm_standardization", False))
 
 
-def split_normalized_segments(normalized_result: str, rr_list: List[Any]) -> List[str]:
-    """? RR ??? ## ??? normalized_result ??????"""
-    segments: List[str] = []
-    for s in rr_list or []:
-        t = str(s).strip()
-        if t:
-            segments.append(t)
-    if segments:
-        return expand_segment_list(segments)
-    norm = (normalized_result or "").strip()
-    if not norm:
-        return []
-    if "##" in norm:
-        parts = norm.split("##")
-    else:
-        parts = norm.split("#")
-    return [p.strip() for p in parts if p.strip()]
-
-
-def expand_segment_list(segments: List[str]) -> List[str]:
-    """RR ??????? ## ??????????"""
-    out: List[str] = []
-    for s in segments:
-        t = str(s).strip()
-        if not t:
-            continue
-        if "##" in t:
-            out.extend(p.strip() for p in t.split("##") if p.strip())
-        elif "#" in t and len(t) > 1:
-            out.extend(p.strip() for p in t.split("#") if p.strip())
-        else:
-            out.append(t)
-    return out
-
-
 def _flat_display_item(seg: str, etype: str) -> Dict[str, Any]:
     return {
         "raw": seg,
@@ -99,67 +64,45 @@ def _flat_display_item(seg: str, etype: str) -> Dict[str, Any]:
     }
 
 
-def rr_result_to_entities(extract_result: dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def ner_result_to_entities(extract_result: dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
-    ?? (entity_display, pipeline_entities)?
-    entity_display?RR ??????????????/???????????????
-    pipeline_entities??????????? ICD ?????
+    将 NER 抽取结果转为 (entity_display, pipeline_entities)。
+    entity_display 供展示用实体；pipeline_entities 供后续 ICD 编码流程。
     """
     display: List[Dict[str, Any]] = []
     pipeline: List[Dict[str, Any]] = []
     seen_display: set[str] = set()
     seen_pipe: set[str] = set()
 
-    enable_rr = bool(extract_result.get("enable_rr", bool(extract_result.get("rr_items"))))
-    source_items = (extract_result.get("rr_items") or []) if enable_rr else (extract_result.get("ner_items") or [])
+    source_items = extract_result.get("ner_items") or []
 
-    def _append(seg: str, etype: str, parent: str, item: dict[str, Any]) -> None:
-        seg = seg.strip()
-        if not seg:
-            return
-        dkey = f"{seg.lower()}\0{etype}"
+    for item in source_items:
+        if not isinstance(item, dict):
+            continue
+        raw = str(item.get("raw") or item.get("span") or "").strip()
+        if not raw:
+            continue
+        etype = str(item.get("type") or "dis")
+
+        dkey = f"{raw.lower()}\0{etype}"
         if dkey not in seen_display:
             seen_display.add(dkey)
-            display.append(_flat_display_item(seg, etype))
-        pkey = seg.lower()
+            display.append(_flat_display_item(raw, etype))
+
+        pkey = raw.lower()
         if pkey not in seen_pipe:
             seen_pipe.add(pkey)
             row: Dict[str, Any] = {
-                "raw": seg,
+                "raw": raw,
                 "type": etype,
                 "type_label": entity_type_label(etype),
                 "source": "ner_rr",
-                "parent_raw": parent,
+                "parent_raw": raw,
             }
             for k in ("start", "end"):
                 if item.get(k) is not None:
                     row[k] = item[k]
             pipeline.append(row)
-
-    if enable_rr:
-        for item in source_items:
-            if not isinstance(item, dict):
-                continue
-            raw = str(item.get("raw") or item.get("span") or "").strip()
-            etype = str(item.get("type") or "dis")
-            rr_list = item.get("RR") or []
-            if isinstance(rr_list, str):
-                rr_list = [rr_list]
-            norm = str(item.get("normalized_result") or "")
-            segments = split_normalized_segments(norm, list(rr_list))
-            if not segments and raw:
-                segments = [raw]
-            for seg in segments:
-                _append(seg, etype, raw, item)
-    else:
-        for item in source_items:
-            if not isinstance(item, dict):
-                continue
-            raw = str(item.get("raw") or item.get("span") or "").strip()
-            if not raw:
-                continue
-            etype = str(item.get("type") or "dis")
-            _append(raw, etype, raw, item)
 
     return display, pipeline
 
@@ -176,12 +119,12 @@ async def _extract_with_remote_api(ehr: str, url: str) -> dict[str, Any]:
 
 
 async def extract_with_ner_rr(ehr: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], dict[str, Any]]:
-    """ NER+RR """
+    """调用 ner_rr 做 NER 实体抽取。"""
     settings = get_settings()
     api_url = settings.ner_rr_api_url.strip()
     if api_url:
         result = await _extract_with_remote_api(ehr, api_url)
-        display, pipeline = rr_result_to_entities(result)
+        display, pipeline = ner_result_to_entities(result)
         return display, pipeline, result
 
     def _run() -> dict[str, Any]:
@@ -191,5 +134,5 @@ async def extract_with_ner_rr(ehr: str) -> Tuple[List[Dict[str, Any]], List[Dict
         return extract_medical_entities(ehr)
 
     result = await asyncio.to_thread(_run)
-    display, pipeline = rr_result_to_entities(result)
+    display, pipeline = ner_result_to_entities(result)
     return display, pipeline, result

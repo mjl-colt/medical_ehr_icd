@@ -13,10 +13,9 @@ cd /home/yiliao/ner_rr
 conda activate yiliao
 ```
 
-中文 EHR 文本处理项目，分两步：
+中文 EHR 文本处理项目：
 
 - `NRE.py`：医学实体抽取
-- `rr_segmentation.py`：仅对 `type=dis` 的疾病实体做 RR 细分
 
 当前提供两个入口：
 
@@ -28,10 +27,9 @@ conda activate yiliao
 - `api.py`：FastAPI 服务，提供 `/health` 和 `/extract`
 - `test.py`：本地交互脚本，同时封装 `extract_medical_entities()`
 - `NRE.py`：NER 模型加载、分段推理、实体过滤
-- `rr_segmentation.py`：疾病 RR 细分
 - `ner_config.json`：运行时配置
 - `ner_mapping.json`：NER 错别字与英文缩写直接映射；修改后下次请求生效
-- `convert_imcs_data.py`：将项目根目录的 `IMCS-V2_train.json` 转成前端可手动选择的批量输入 JSON
+- `convert_imcs_data.py`：将项目根目录的 `IMCS-V2_train.json` 转成批量输入 JSON
 
 ## IMCS-V2 批量输入转换
 
@@ -53,7 +51,7 @@ data/imcs_converted.json
 python convert_imcs_data.py
 ```
 
-输出 JSON 是数组格式，每条记录包含 `id`、`original_diagnosis` 和 `ehr_text`，可在前端 JSON 批量输入处手动选择。
+输出 JSON 是数组格式，每条记录包含 `id`、`original_diagnosis` 和 `ehr_text`，供批量输入使用。
 
 ## 本地测试
 
@@ -64,7 +62,6 @@ python test.py
 输出包含：
 
 - `ner_items`：实体抽取结果
-- `rr_items`：疾病实体 RR 细分结果
 
 ## 启动接口
 
@@ -123,16 +120,12 @@ ss -lntp | grep 8001
 ```json
 {
   "entity_count": 0,
-  "dis_count": 0,
-  "ner_items": [],
-  "rr_items": []
+  "ner_items": []
 }
 ```
 
 - `entity_count`：`output_types` 过滤后的实体总数，也就是 `ner_items` 的条数
-- `dis_count`：`rr_items` 中疾病实体总数
 - `ner_items`：实体抽取结果列表
-- `rr_items`：疾病实体的 RR 细分结果列表；当 `enable_rr=false` 时为空列表
 
 `ner_items` 单项结构：
 
@@ -150,38 +143,18 @@ ss -lntp | grep 8001
 - `end`：实体结束位置，按原文字符下标计，右开区间
 - `type`：实体类型
 
-`rr_items` 单项结构：
-
-```json
-{
-  "raw": "高血压",
-  "start": 82,
-  "end": 85,
-  "type": "dis",
-  "normalized_result": "高血压",
-  "RR": ["高血压"]
-}
-```
-
-- `raw` / `start` / `end` / `type`：与 `ner_items` 含义一致
-- `normalized_result`：RR 细分后的规范化结果
-- `RR`：RR 细分结果列表
-
 ## 配置
 
 `NRE.py` 每次请求都会读取 `ner_config.json`：
 
 ```json
 {
-  "enable_rr": false,
   "enable_llm_standardization": false,
   "output_types": ["dis", "dru"]
 }
 ```
 
 - `output_types=["dis", "dru"]`：控制输出的实体 `type`
-- `enable_rr=false`：只输出 `NER` 结果，不调用 `RR`
-- `enable_rr=true`：对疾病实体继续执行 `RR`
 - `enable_llm_standardization=true`：后端调用 LLM 对 NER 实体标准化；默认 `false`，此时不调用 LLM，直接以实体 `raw` 作为 `normalized`
 - 修改配置后，新请求会直接生效
 

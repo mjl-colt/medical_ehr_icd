@@ -14,7 +14,7 @@ class CodingState(TypedDict, total=False):
     ehr_text: str
     entities: List[Dict[str, Any]]
     entity_display: List[Dict[str, Any]]
-    ner_rr_result: Dict[str, Any]
+    ner_result: Dict[str, Any]
     normalized: List[Dict[str, Any]]
     standardize_enabled: bool
     knowledge_cards: Dict[str, str]
@@ -34,7 +34,7 @@ async def ner_step(state: CodingState) -> Dict[str, Any]:
     display, entities, raw = await ner_service.extract_entities_with_display(state["ehr_text"])
     out: Dict[str, Any] = {"entities": entities, "entity_display": display}
     if raw is not None:
-        out["ner_rr_result"] = raw
+        out["ner_result"] = raw
     return out
 
 
