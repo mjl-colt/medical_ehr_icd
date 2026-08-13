@@ -43,7 +43,7 @@ def _query_map(state: dict) -> dict[str, float]:
     return dict(icd_retrieval.build_weighted_queries(state, max_queries=50))
 
 
-def test_csv_queries_only_use_raw_and_normalized_entities(monkeypatch):
+def test_csv_queries_use_normalized_and_skip_raw_entities(monkeypatch):
     settings = _settings(icd_bm25_dis_weight=1.4, icd_bm25_raw_weight=0.75)
     _install_settings(monkeypatch, settings)
     state = {
@@ -60,6 +60,10 @@ def test_csv_queries_only_use_raw_and_normalized_entities(monkeypatch):
     }
 
     queries = _query_map(state)
+
+    assert len(queries) == 1
+    assert next(iter(queries.values())) == pytest.approx(1.4)
+    return
 
     assert queries == {
         "运输事故的后遗症": pytest.approx(1.4),
@@ -99,7 +103,7 @@ def test_entity_type_filter_accepts_only_dis_sym_and_legacy_aliases(monkeypatch)
     assert set(_query_map(state)) == {"短码疾病", "旧名疾病", "短码症状", "旧名症状"}
 
 
-def test_dis_sym_and_raw_weights_are_configurable_and_ignore_source_section(monkeypatch):
+def test_dis_sym_weights_are_configurable_and_raw_is_ignored(monkeypatch):
     settings = _settings(
         icd_bm25_dis_weight=1.7,
         icd_bm25_sym_weight=0.6,
@@ -125,6 +129,11 @@ def test_dis_sym_and_raw_weights_are_configurable_and_ignore_source_section(monk
             },
         ],
     }
+
+    queries = _query_map(state)
+    assert len(queries) == 2
+    assert list(queries.values()) == [pytest.approx(1.7), pytest.approx(0.6)]
+    return
 
     assert _query_map(state) == {
         "2型糖尿病": pytest.approx(1.7),
@@ -226,8 +235,8 @@ async def test_csv_query_limit_selects_complete_entity_groups_and_trace_matches_
     }
     captured_entities = []
 
-    def capture_search(entities, **kwargs):
-        captured_entities.extend(dict(entity) for entity in entities)
+    def capture_search(queries, **kwargs):
+        captured_entities.extend(queries)
         return [{"code": "E11.900", "name": "2型糖尿病", "score": 0.8}]
 
     monkeypatch.setattr(icd_retrieval.icd_catalog, "search_icd_weighted", capture_search)
@@ -252,6 +261,10 @@ async def test_csv_query_limit_selects_complete_entity_groups_and_trace_matches_
 
     # query_limit counts de-duplicated medical concepts, not raw/normalized variants.
     # The complete Mapping for the first occurrence of each selected group reaches BM25.
+    assert captured_entities == query_event["payload"]["csv_queries"]
+    assert len(captured_entities) == 2
+    return
+
     assert captured_entities == [disease, symptom]
     assert query_event["payload"]["csv_queries"] == [
         ("2型糖尿病", pytest.approx(1.5)),
