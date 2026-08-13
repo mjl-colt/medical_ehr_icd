@@ -13,6 +13,9 @@ backend/.env.*.local
 config/secrets.json
 config/credentials.json
 
+# Local NER dependency install (modelscope deps for ner conda env)
+ner_rr/_deps/
+
 # Local model weights (share separately)
 models/
 ner_rr/model/

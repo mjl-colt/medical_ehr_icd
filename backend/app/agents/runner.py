@@ -197,7 +197,7 @@ async def run_icd_pipeline(ehr_text: str) -> AsyncGenerator[Dict[str, Any], None
                 step_elapsed,
             )
             state.update(delta)
-            trace.record(key, _trace_stage_payload(key, state), step_elapsed)
+            trace.record(key, _build_trace_payload(key, state), step_elapsed)
             yield {"event": "step", "data": json.dumps({"node": sse_node, "status": "done"}, ensure_ascii=False)}
             await asyncio.sleep(0.05)
             continue
@@ -233,7 +233,7 @@ async def run_icd_pipeline(ehr_text: str) -> AsyncGenerator[Dict[str, Any], None
         elif key == "coordinator":
             ranking_duration += step_elapsed
         else:
-            trace.record(key, _trace_stage_payload(key, state), step_elapsed)
+            trace.record(key, _build_trace_payload(key, state), step_elapsed)
 
         if key == "ner":
             items = state.get("entity_display") or state.get("entities") or []
@@ -281,7 +281,7 @@ async def run_icd_pipeline(ehr_text: str) -> AsyncGenerator[Dict[str, Any], None
             )
             codes_raw = list(state.get("final_codes") or [])
             final_list = _normalize_final_codes(codes_raw, list(pool))
-            trace.record("ranking", _trace_ranking_payload(state, final_list), ranking_duration)
+            trace.record("ranking", _build_ranking_trace(state, final_list), ranking_duration)
             try:
                 async for piece in pipeline_llm.stream_encoding_rationale(
                     state["ehr_text"],
