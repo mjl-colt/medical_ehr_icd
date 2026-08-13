@@ -12,7 +12,7 @@ if sys.platform == 'win32':
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8')
 
-session_id = "5238bf0d-2fa4-40c1-b3bd-e0f8868c9992"
+session_id = "af5c218b-1d4d-4c4a-88ec-0e68f4f3093e"
 ehr_text = """主诉：左膝疼痛、屈伸不利半年余，加重一周。现病史：患者近半年上下楼及久行后左膝酸痛明显，休息后可缓解，近一周出现偶发卡顿感，蹲起困难。既往未诉明显外伤史。查体：左膝轻度肿胀，内外侧关节间隙压痛，活动时可闻及摩擦音，浮髌试验阴性。辅助检查：膝关节片示关节间隙变窄、骨赘形成，关节腔内见小片状游离高密度影。处理：予止痛、护膝制动、功能锻炼指导，建议骨科随诊，必要时行关节镜进一步处理。"""
 
 payload = {
