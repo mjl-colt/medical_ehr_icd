@@ -13,7 +13,7 @@ models/
 ner_rr/model/
 └─ nlp_raner_named-entity-recognition_chinese-base-cmeee/
 
-backend/app/data/rag/
+data/rag/
 ├─ icd_faiss.index
 └─ icd_faiss_meta.json
 

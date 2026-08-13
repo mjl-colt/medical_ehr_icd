@@ -9,11 +9,11 @@ from typing import Any, Dict, Iterator, List, Optional
 
 from app.services.icd import icd_catalog
 
-_BACKEND_ROOT = Path(__file__).resolve().parents[2]
+_PROJECT_ROOT = Path(__file__).resolve().parents[4]
 
 
 def rag_data_dir() -> Path:
-    return _BACKEND_ROOT / "app" / "data" / "rag"
+    return _PROJECT_ROOT / "data" / "rag"
 
 
 _WS = re.compile(r"\s+")

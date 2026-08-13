@@ -23,12 +23,12 @@ _meta: List[Dict[str, Any]] = []
 _dim = 0
 
 
-def _backend_root() -> Path:
-    return Path(__file__).resolve().parents[2]
+def _project_root() -> Path:
+    return Path(__file__).resolve().parents[4]
 
 
 def default_rag_dir() -> Path:
-    return _backend_root() / "app" / "data" / "rag"
+    return _project_root() / "data" / "rag"
 
 
 
@@ -37,7 +37,7 @@ def resolved_index_path() -> Path:
     raw = (s.icd_rag_index_path or "").strip()
     p = Path(raw) if raw else default_rag_dir() / "icd_faiss.index"
     if not p.is_absolute():
-        p = (_backend_root() / p).resolve()
+        p = (_project_root() / p).resolve()
     return p
 
 
@@ -46,7 +46,7 @@ def resolved_meta_path() -> Path:
     raw = (s.icd_rag_meta_path or "").strip()
     p = Path(raw) if raw else default_rag_dir() / "icd_faiss_meta.json"
     if not p.is_absolute():
-        p = (_backend_root() / p).resolve()
+        p = (_project_root() / p).resolve()
     return p
 
 

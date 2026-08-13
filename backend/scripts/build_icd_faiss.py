@@ -25,7 +25,7 @@ def main() -> None:
     ap.add_argument("--model", default="Alibaba-NLP/gte-multilingual-base", help="HuggingFace 句向量模型")
     ap.add_argument("--device", default="", help="cuda / cpu，空则自动")
     ap.add_argument("--batch-size", type=int, default=32)
-    ap.add_argument("--input", type=Path, default=None, help="清洗 CSV，默认 app/data/rag/icd_rag_cleaned.csv")
+    ap.add_argument("--input", type=Path, default=None, help="清洗 CSV，默认 data/rag/icd_rag_cleaned.csv")
     ap.add_argument("--index-out", type=Path, default=None)
     ap.add_argument("--meta-out", type=Path, default=None)
     args = ap.parse_args()

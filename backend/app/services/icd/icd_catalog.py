@@ -6,8 +6,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-# backend/（含 app/、与 uvicorn 工作目录无关的解析锚点）
-_BACKEND_ROOT = Path(__file__).resolve().parents[2]
+# 项目根目录（data/ 等资源的解析锚点）
+_PROJECT_ROOT = Path(__file__).resolve().parents[4]
 
 
 def icd_csv_path() -> Path:
@@ -17,10 +17,10 @@ def icd_csv_path() -> Path:
     if custom:
         p = Path(custom)
         if not p.is_absolute():
-            p = _BACKEND_ROOT / p
+            p = _PROJECT_ROOT / p
         return p
-    full = _BACKEND_ROOT / "app" / "data" / "icd10.csv"
-    sample = _BACKEND_ROOT / "app" / "data" / "icd10_sample.csv"
+    full = _PROJECT_ROOT / "data" / "icd10.csv"
+    sample = _PROJECT_ROOT / "data" / "icd10_sample.csv"
     return full if full.exists() else sample
 
 

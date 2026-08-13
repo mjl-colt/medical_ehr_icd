@@ -22,8 +22,8 @@ ner_rr/model/
 
 # Large datasets and generated vector indexes (share separately)
 IMCS-V2_train.json
-backend/app/data/rag/*.index
-backend/app/data/rag/icd_faiss_meta.json
+data/rag/*.index
+data/rag/icd_faiss_meta.json
 
 # Python caches and virtual environments
 __pycache__/
@@ -57,3 +57,5 @@ CLAUDE.md
 .idea/
 .DS_Store
 Thumbs.db
+
+logs
