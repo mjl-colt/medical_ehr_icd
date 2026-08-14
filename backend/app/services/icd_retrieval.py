@@ -10,7 +10,6 @@ from app.core.config import get_settings
 from app.core.logger import get_logger
 from app.services import icd_catalog
 from app.services.ablation_metrics import get_recorder
-from app.services.icd_rag_prepare import strip_markdown_to_plain
 
 logger = get_logger("icd_retrieval")
 
@@ -66,7 +65,7 @@ def build_entity_queries(
     sym_weight: float,
     raw_weight: float,
 ) -> List[Tuple[str, float]]:
-    """从标准化结果生成查询；不读取 EHR、来源或病历章节。"""
+    """Build BM25 queries from normalized entities only; raw EHR text is not used."""
     weighted: List[Tuple[str, float]] = []
     type_weights = {"dis": float(dis_weight), "sym": float(sym_weight)}
 
@@ -78,13 +77,62 @@ def build_entity_queries(
             continue
         base_weight = type_weights[entity_type]
         normalized_text = str(item.get("normalized") or "").strip()
-        raw_text = str(item.get("raw") or "").strip()
         if normalized_text:
             weighted.append((normalized_text, base_weight))
-        if raw_text and raw_text != normalized_text:
-            weighted.append((raw_text, base_weight * float(raw_weight)))
 
+    _ = raw_weight
     return weighted
+
+
+def _iter_card_query_rows(value: Any) -> List[Tuple[str, float]]:
+    rows: List[Tuple[str, float]] = []
+    if isinstance(value, Mapping):
+        for item in value.values():
+            rows.extend(_iter_card_query_rows(item))
+        return rows
+    if isinstance(value, list):
+        for item in value:
+            rows.extend(_iter_card_query_rows(item))
+        return rows
+    if isinstance(value, tuple) and len(value) >= 2:
+        query = str(value[0] or "").strip()
+        try:
+            weight = float(value[1])
+        except (TypeError, ValueError):
+            weight = 1.0
+        if query:
+            rows.append((query, weight))
+        return rows
+    return rows
+
+
+def build_card_bm25_queries(state: Mapping[str, Any]) -> List[Tuple[str, float]]:
+    return _iter_card_query_rows(state.get("knowledge_card_keyword_queries") or {})
+
+
+def _dedupe_weighted_queries(
+    queries: List[Tuple[str, float]],
+    *,
+    max_queries: int,
+) -> List[Tuple[str, float]]:
+    best: Dict[str, Tuple[str, float]] = {}
+    for query, weight in queries:
+        q = " ".join(str(query or "").split()).strip()
+        if len(q) < 2:
+            continue
+        try:
+            w = float(weight)
+        except (TypeError, ValueError):
+            continue
+        if w <= 0.0:
+            continue
+        key = q.casefold()[:500]
+        prev = best.get(key)
+        if prev is None or w > prev[1]:
+            best[key] = (q[:500], w)
+    rows = list(best.values())
+    rows.sort(key=lambda item: -item[1])
+    return rows[: max(0, int(max_queries))]
 
 
 def build_weighted_queries(
@@ -102,22 +150,10 @@ def build_weighted_queries(
         selected,
         dis_weight=float(getattr(settings, "icd_bm25_dis_weight", 1.2)),
         sym_weight=float(getattr(settings, "icd_bm25_sym_weight", 1.0)),
-        raw_weight=float(getattr(settings, "icd_bm25_raw_weight", 0.9)),
+        raw_weight=float(getattr(settings, "icd_bm25_raw_weight", 0.0)),
     )
-
-    # 去重查询串（保留较高权重）
-    best: Dict[str, float] = {}
-    for q, w in weighted:
-        qn = q.strip()
-        if len(qn) < 2:
-            continue
-        key = qn[:500]
-        prev = best.get(key, 0.0)
-        if w > prev:
-            best[key] = w
-
-    merged_list = sorted(best.items(), key=lambda x: -x[1])
-    return [(q, w) for q, w in merged_list]
+    weighted.extend(build_card_bm25_queries(state))
+    return _dedupe_weighted_queries(weighted, max_queries=max_queries)
 
 
 def build_rag_queries_from_knowledge_cards(
@@ -125,29 +161,18 @@ def build_rag_queries_from_knowledge_cards(
     max_queries: int,
 ) -> List[Tuple[str, float]]:
     """
-    RAG 子系统输入：**仅知识卡**。
-    每条查询 = 实体名（若有）+ 知识卡正文（Markdown 转纯文本），供向量化后在 FAISS 中检索 ICD 候选。
-    输出候选由 `icd_rag_engine.search_weighted_queries` 产生，再与 CSV 路径结果在 `retrieve_candidates` 中合并。
+    RAG queries come only from structured knowledge-card semantic_query values.
+    keyword_queries / modifier_queries go to BM25; markdown and avoid_terms are not retrieval queries.
     """
-    cards = state.get("knowledge_cards") or {}
-    out: List[Tuple[str, float]] = []
-    for entity, md in cards.items():
-        ent = str(entity or "").strip()
-        plain = strip_markdown_to_plain(str(md or ""))
-        if ent and plain:
-            q = f"{ent} {plain}".strip()
-        elif plain:
-            q = plain
-        else:
-            q = ent
-        if len(q.strip()) < 4:
-            continue
-        # 单卡一条查询；权重 1.0（卡片间平等，由向量相似度区分）
-        out.append((q[:2000], 1.0))
-    if max_queries <= 0:
-        return []
-    return out[:max_queries]
-
+    semantic_queries = state.get("knowledge_card_semantic_queries") or {}
+    semantic_weight = float(getattr(get_settings(), "icd_card_semantic_weight", 0.5))
+    semantic_out: List[Tuple[str, float]] = []
+    if isinstance(semantic_queries, Mapping):
+        for query in semantic_queries.values():
+            q = " ".join(str(query or "").split()).strip()
+            if len(q) >= 4:
+                semantic_out.append((q[:1000], semantic_weight))
+    return _dedupe_weighted_queries(semantic_out, max_queries=max_queries)
 
 def merge_icd_candidate_sources(
     csv_hits: List[Dict[str, Any]],
@@ -419,29 +444,77 @@ def _handle_rag_unavailable(policy: str, message: str) -> List[Dict[str, Any]]:
     return []
 
 
+def _collect_avoid_terms(state: Mapping[str, Any]) -> List[str]:
+    raw = state.get("knowledge_card_avoid_terms") or {}
+    terms: List[str] = []
+    seen: set[str] = set()
+
+    def visit(value: Any) -> None:
+        if isinstance(value, Mapping):
+            for item in value.values():
+                visit(item)
+            return
+        if isinstance(value, list):
+            for item in value:
+                visit(item)
+            return
+        text = str(value or "").strip()
+        if not text or len(text) < 2:
+            return
+        key = text.casefold()
+        if key in seen:
+            return
+        seen.add(key)
+        terms.append(text[:80])
+
+    visit(raw)
+    return terms
+
+
+def _apply_avoid_term_marks(
+    candidates: List[Dict[str, Any]],
+    state: Mapping[str, Any],
+    settings: Any,
+) -> List[Dict[str, Any]]:
+    if not bool(getattr(settings, "icd_avoid_term_mark_enabled", True)):
+        return candidates
+    terms = _collect_avoid_terms(state)
+    if not terms:
+        return candidates
+    marked: List[Dict[str, Any]] = []
+    for row in candidates:
+        haystack = " ".join(
+            str(row.get(key) or "")
+            for key in ("name", "rag_description", "match_reason")
+        )
+        matched = [term for term in terms if term and term in haystack]
+        if matched:
+            row = dict(row)
+            row["avoid_term_hit"] = True
+            row["avoid_terms"] = matched[:5]
+        marked.append(row)
+    return marked
+
+
 def _search_csv_candidates(
-    entities: List[Dict[str, Any]],
+    weighted_queries: List[Tuple[str, float]],
     ehr: str,
     settings: Any,
     recall_cap: int,
 ) -> List[Dict[str, Any]]:
     # ``ehr`` 保留在固定内部签名中，CSV 路不再使用全文作为兜底查询。
     _ = ehr
-    entities = _prepare_csv_entities(
-        entities,
-        int(getattr(settings, "icd_csv_query_limit", 18)),
-    )
-    if not entities:
+    if not weighted_queries:
         return []
     # 通过兼容包装器承接结构化实体；旧测试/离线调用仍可 patch 同一入口。
     rows = icd_catalog.search_icd_weighted(
-        entities,
+        weighted_queries,
         max_total=recall_cap,
         per_query_cap=int(getattr(settings, "icd_bm25_per_variant_top_k", 50)),
-        query_limit=len(entities),
+        query_limit=len(weighted_queries),
         min_bm25_score=float(getattr(settings, "icd_bm25_min_score", 0.0)),
         min_relative_score=float(getattr(settings, "icd_bm25_min_relative_score", 0.0)),
-        raw_weight=float(getattr(settings, "icd_bm25_raw_weight", 0.9)),
+        raw_weight=float(getattr(settings, "icd_bm25_raw_weight", 0.0)),
         dis_weight=float(getattr(settings, "icd_bm25_dis_weight", 1.2)),
         sym_weight=float(getattr(settings, "icd_bm25_sym_weight", 1.0)),
         entity_rrf_k=int(getattr(settings, "icd_bm25_entity_rrf_k", 60)),
@@ -473,11 +546,6 @@ async def retrieve_candidates(
     )
     merge_floor = float(getattr(s, "icd_merge_min_score_effective", 0.12))
 
-    normalized_entities = [
-        dict(item)
-        for item in list(state.get("normalized") or [])
-        if isinstance(item, Mapping)
-    ]
     wq = build_weighted_queries(
         state,
         max_queries=int(getattr(s, "icd_csv_query_limit", 18)),
@@ -490,7 +558,7 @@ async def retrieve_candidates(
     if mode in {"csv", "dual"}:
         csv_out = await _run_sync_in_thread(
             _search_csv_candidates,
-            normalized_entities,
+            wq,
             ehr,
             s,
             recall_cap,
@@ -556,7 +624,7 @@ async def retrieve_candidates(
     if mode == "rag" and not rag_out and rag_policy == "fallback_csv":
         csv_out = await _run_sync_in_thread(
             _search_csv_candidates,
-            normalized_entities,
+            wq,
             ehr,
             s,
             recall_cap,
@@ -577,6 +645,8 @@ async def retrieve_candidates(
             rag_weight=float(getattr(s, "icd_dual_rag_weight", 1.0)),
             rrf_k=int(getattr(s, "icd_dual_rrf_k", 60)),
         )
+
+    merged = _apply_avoid_term_marks(merged, state, s)
 
     if not merged:
         recorder.record(

@@ -103,14 +103,22 @@ def _trace_stage_payload(key: str, state: nodes.CodingState) -> Dict[str, Any]:
             "entity_keys": entity_keys,
             "ehr_context_chars": min(len(state.get("ehr_text") or ""), 1200),
             "cards": cards,
+            "keyword_queries": dict(state.get("knowledge_card_keyword_queries") or {}),
+            "semantic_queries": dict(state.get("knowledge_card_semantic_queries") or {}),
+            "avoid_terms": dict(state.get("knowledge_card_avoid_terms") or {}),
         }
     if key == "retrieve":
         queries = icd_retrieval.build_weighted_queries(
             state,
             max_queries=int(get_settings().icd_csv_query_limit),
         )
+        rag_queries = icd_retrieval.build_rag_queries_from_knowledge_cards(
+            state,
+            int(get_settings().icd_rag_max_weighted_queries),
+        )
         return {
             "csv_queries": [{"text": text, "weight": round(weight, 2)} for text, weight in queries],
+            "rag_queries": [{"text": text, "weight": round(weight, 2)} for text, weight in rag_queries],
             "candidates": list(state.get("candidates") or []),
         }
     return {}
@@ -144,6 +152,10 @@ async def run_icd_pipeline(ehr_text: str) -> AsyncGenerator[Dict[str, Any], None
         if key == "kcr":
             try:
                 cards: Dict[str, str] = {}
+                structured_cards: Dict[str, Dict[str, Any]] = {}
+                keyword_queries: Dict[str, list[tuple[str, float]]] = {}
+                semantic_queries: Dict[str, str] = {}
+                avoid_terms: Dict[str, list[str]] = {}
                 card_keys: list[str] = []
                 for n in state.get("normalized") or []:
                     card_key = str(n.get("normalized") or n.get("raw") or "").strip()
@@ -151,15 +163,31 @@ async def run_icd_pipeline(ehr_text: str) -> AsyncGenerator[Dict[str, Any], None
                         card_keys.append(card_key)
                 unique = list(dict.fromkeys(card_keys))
                 if unique:
-                    async for ent, md in pipeline_llm.knowledge_cards_stream(state["ehr_text"], unique):
+                    async for ent, card in pipeline_llm.knowledge_cards_stream(state["ehr_text"], unique):
+                        md = str(card.get("markdown") or "")
                         cards[ent] = md
+                        structured_cards[ent] = card
+                        keyword_queries[ent] = pipeline_llm.knowledge_card_keyword_queries(ent, card)
+                        semantic_queries[ent] = pipeline_llm.knowledge_card_semantic_query(ent, card)
+                        avoid_terms[ent] = pipeline_llm.knowledge_card_avoid_terms(card)
                         yield {
                             "event": "card",
                             "data": json.dumps({"entity": ent, "markdown": md}, ensure_ascii=False),
                         }
                         await asyncio.sleep(0)
                 ordered_cards = {k: cards[k] for k in unique if k in cards}
-                delta = {"knowledge_cards": ordered_cards}
+                ordered_structured = {k: structured_cards[k] for k in unique if k in structured_cards}
+                ordered_keyword_queries = {k: keyword_queries[k] for k in unique if k in keyword_queries}
+                ordered_semantic_queries = {k: semantic_queries[k] for k in unique if k in semantic_queries}
+                ordered_avoid_terms = {k: avoid_terms[k] for k in unique if k in avoid_terms}
+                delta = {
+                    "knowledge_cards": ordered_cards,
+                    "knowledge_card_structured": ordered_structured,
+                    "knowledge_card_keyword_queries": ordered_keyword_queries,
+                    "knowledge_card_semantic_queries": ordered_semantic_queries,
+                    "knowledge_card_avoid_terms": ordered_avoid_terms,
+                }
+
             except asyncio.CancelledError:
                 trace.write()
                 raise
@@ -234,10 +262,6 @@ async def run_icd_pipeline(ehr_text: str) -> AsyncGenerator[Dict[str, Any], None
                 "data": json.dumps({"items": items}, ensure_ascii=False),
             }
             await asyncio.sleep(0)
-        elif key == "kcr":
-            for ent, md in (state.get("knowledge_cards") or {}).items():
-                yield {"event": "card", "data": json.dumps({"entity": ent, "markdown": md}, ensure_ascii=False)}
-                await asyncio.sleep(0)
         elif key == "retrieve":
             for c in state.get("candidates") or []:
                 yield {"event": "candidate", "data": json.dumps(c, ensure_ascii=False)}

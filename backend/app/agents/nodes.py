@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
-from typing import Any, Dict, List, TypedDict
+from typing import Any, Dict, List, Tuple, TypedDict
 
 from app.core.config import get_settings
 from app.services import icd_retrieval, ner_service, pipeline_llm
@@ -19,6 +19,10 @@ class CodingState(TypedDict, total=False):
     standardized_entities: List[Dict[str, Any]]
     standardize_enabled: bool
     knowledge_cards: Dict[str, str]
+    knowledge_card_structured: Dict[str, Dict[str, Any]]
+    knowledge_card_keyword_queries: Dict[str, List[Tuple[str, float]]]
+    knowledge_card_semantic_queries: Dict[str, str]
+    knowledge_card_avoid_terms: Dict[str, List[str]]
     candidates: List[Dict[str, Any]]
     expert_rank: List[Dict[str, Any]]
     clinician_rank: List[Dict[str, Any]]
@@ -62,14 +66,6 @@ async def standardize_step(state: CodingState) -> Dict[str, Any]:
     }
 
 
-# async def kcr_step(state: CodingState) -> Dict[str, Any]:
-#     cards: Dict[str, str] = {}
-#     for n in state.get("normalized") or []:
-#         key = str(n.get("normalized") or n.get("raw") or "").strip()
-#         if not key:
-#             continue
-#         cards[key] = await pipeline_llm.knowledge_card(state["ehr_text"], key)
-#     return {"knowledge_cards": cards}
 async def kcr_step(state: CodingState) -> Dict[str, Any]:
     keys: list[str] = []
     for n in state.get("normalized") or []:
@@ -78,11 +74,37 @@ async def kcr_step(state: CodingState) -> Dict[str, Any]:
             keys.append(key)
     unique = list(dict.fromkeys(keys))
     if not unique:
-        return {"knowledge_cards": {}}
-    cards = await pipeline_llm.knowledge_cards_batch(state["ehr_text"], unique)
+        return {
+            "knowledge_cards": {},
+            "knowledge_card_structured": {},
+            "knowledge_card_keyword_queries": {},
+            "knowledge_card_semantic_queries": {},
+            "knowledge_card_avoid_terms": {},
+        }
+    structured = await pipeline_llm.knowledge_cards_batch_structured(state["ehr_text"], unique)
+    cards = {k: str(v.get("markdown") or "") for k, v in structured.items()}
+    keyword_queries = {
+        k: pipeline_llm.knowledge_card_keyword_queries(k, v)
+        for k, v in structured.items()
+    }
+    semantic_queries = {
+        k: pipeline_llm.knowledge_card_semantic_query(k, v)
+        for k, v in structured.items()
+    }
+    avoid_terms = {
+        k: pipeline_llm.knowledge_card_avoid_terms(v)
+        for k, v in structured.items()
+    }
     print(f"cards: {cards}")
-    return {"knowledge_cards": cards}
-
+    print(f"card_keyword_queries: {keyword_queries}")
+    print(f"card_semantic_queries: {semantic_queries}")
+    return {
+        "knowledge_cards": cards,
+        "knowledge_card_structured": structured,
+        "knowledge_card_keyword_queries": keyword_queries,
+        "knowledge_card_semantic_queries": semantic_queries,
+        "knowledge_card_avoid_terms": avoid_terms,
+    }
 
 async def retrieve_step(state: CodingState) -> Dict[str, Any]:
     cands = await icd_retrieval.retrieve_candidates(state, max_total=12)

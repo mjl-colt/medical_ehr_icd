@@ -15,11 +15,11 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./icd.db"
 
     # DeepSeek / OpenAI 兼容：与官方 SDK 一致，默认 DeepSeek
-    llm_base_url: str = "https://ai.yxkl.cloud/v1"
-    llm_api_key: str = "sk-qrDeaqMdkR5nqq7adVOgukkjuEuSVOu1A6Hyi3wrRP5O2pRv"
+    llm_base_url: str = "https://api.deepseek.com"
+    llm_api_key: str = ""
     # 可选：与官方示例一致的环境变量名
     deepseek_api_key: str = ""
-    llm_model: str = "Deepseek-v4-pro"
+    llm_model: str = "deepseek-v4-pro"
 
     # DeepSeek 思考链（与官方 extra_body + reasoning_effort 对齐；若接口报错会自动降级重试）
     llm_deepseek_thinking: bool = True
@@ -54,14 +54,18 @@ class Settings(BaseSettings):
     icd_bm25_per_variant_top_k: Annotated[int, Field(ge=1, le=500)] = 50
     icd_bm25_min_score: Annotated[float, Field(ge=0.0)] = 0.0
     icd_bm25_min_relative_score: Annotated[float, Field(ge=0.0, le=1.0)] = 0.0
-    icd_bm25_raw_weight: Annotated[float, Field(gt=0.0, le=10.0)] = 0.9
+    icd_bm25_raw_weight: Annotated[float, Field(ge=0.0, le=10.0)] = 0.0
     icd_bm25_dis_weight: Annotated[float, Field(gt=0.0, le=10.0)] = 1.2
     icd_bm25_sym_weight: Annotated[float, Field(gt=0.0, le=10.0)] = 1.0
+    icd_card_keyword_weight: Annotated[float, Field(ge=0.0, le=10.0)] = 1.0
+    icd_card_modifier_weight: Annotated[float, Field(ge=0.0, le=10.0)] = 0.7
+    icd_card_semantic_weight: Annotated[float, Field(ge=0.0, le=10.0)] = 0.5
+    icd_avoid_term_mark_enabled: bool = True
     icd_bm25_entity_rrf_k: Annotated[int, Field(ge=1, le=1000)] = 60
     # CSV BM25 与知识卡 FAISS 只按各自排名做融合，避免比较异构原始分数。
     icd_dual_rrf_k: Annotated[int, Field(ge=1, le=1000)] = 60
     icd_dual_bm25_weight: Annotated[float, Field(gt=0.0, le=10.0)] = 1.0
-    icd_dual_rag_weight: Annotated[float, Field(gt=0.0, le=10.0)] = 1.0
+    icd_dual_rag_weight: Annotated[float, Field(gt=0.0, le=10.0)] = 0.5
     # GTE 系多语种嵌入（中文 ICD 友好）；可改为其它 HuggingFace 句向量模型
     icd_rag_embed_model: str = "Alibaba-NLP/gte-multilingual-base"
     icd_rag_top_k: Annotated[int, Field(ge=1, le=500)] = 12
@@ -118,7 +122,7 @@ class Settings(BaseSettings):
     medical_kb_bm25_include_rag_text_like: bool = False
     medical_kb_candidate_top_k: int = 12
     medical_kb_rag_parallel_workers: int = 4
-    medical_kb_rerank_enabled: bool = True
+    medical_kb_rerank_enabled: bool = False
     medical_kb_rerank_model_name: str = "D:/develop/code/medical_ehr_icd/models/bge-reranker-v2-m3"
     medical_kb_rerank_min_score: float = 0.0
     medical_kb_rerank_batch_size: int = 12

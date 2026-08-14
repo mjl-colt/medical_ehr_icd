@@ -420,6 +420,122 @@ def _parse_knowledge_cards_batch_llm(
     return parsed
 
 
+
+def _coerce_str(value: Any, *, max_chars: int) -> str:
+    text = str(value or "").strip()
+    return text[:max_chars]
+
+
+def _coerce_str_list(value: Any, *, max_items: int, max_chars: int) -> list[str]:
+    if isinstance(value, str):
+        raw_items = [value]
+    elif isinstance(value, list):
+        raw_items = value
+    else:
+        raw_items = []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        text = " ".join(text.split())[:max_chars]
+        key = text.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(text)
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def _normalize_card_struct(entity: str, raw_card: dict[str, Any]) -> dict[str, Any]:
+    key = (entity or "").strip()
+    md = str(raw_card.get("markdown") or raw_card.get("content") or "").strip()
+    keyword_queries = _coerce_str_list(
+        raw_card.get("keyword_queries") or raw_card.get("recall_terms"),
+        max_items=8,
+        max_chars=40,
+    )
+    modifier_queries = _coerce_str_list(raw_card.get("modifier_queries"), max_items=8, max_chars=60)
+    legacy_modifiers = _coerce_str_list(raw_card.get("icd_modifiers"), max_items=8, max_chars=30)
+    for modifier in legacy_modifiers:
+        candidate = f"{key} {modifier}".strip() if key and key not in modifier else modifier
+        if candidate and candidate not in modifier_queries:
+            modifier_queries.append(candidate[:60])
+        if len(modifier_queries) >= 8:
+            break
+    semantic_query = _coerce_str(raw_card.get("semantic_query"), max_chars=500)
+    avoid_terms = _coerce_str_list(raw_card.get("avoid_terms"), max_items=8, max_chars=40)
+    if key and key not in keyword_queries:
+        keyword_queries.insert(0, key)
+    return {
+        "markdown": md,
+        "keyword_queries": keyword_queries[:8],
+        "modifier_queries": modifier_queries[:8],
+        "semantic_query": semantic_query,
+        "avoid_terms": avoid_terms,
+    }
+
+
+def knowledge_card_keyword_queries(entity: str, card: dict[str, Any]) -> list[tuple[str, float]]:
+    s = get_settings()
+    keyword_weight = float(getattr(s, "icd_card_keyword_weight", 1.0))
+    modifier_weight = float(getattr(s, "icd_card_modifier_weight", 0.7))
+    weighted: list[tuple[str, float]] = []
+    for query in _coerce_str_list(card.get("keyword_queries"), max_items=8, max_chars=80):
+        weighted.append((query, keyword_weight))
+    for query in _coerce_str_list(card.get("modifier_queries"), max_items=8, max_chars=100):
+        weighted.append((query, modifier_weight))
+    key = (entity or "").strip()
+    if key:
+        weighted.append((key, keyword_weight))
+    return weighted
+
+
+def knowledge_card_semantic_query(entity: str, card: dict[str, Any]) -> str:
+    semantic = _coerce_str(card.get("semantic_query"), max_chars=500)
+    if semantic:
+        return semantic
+    return (entity or "").strip()
+
+
+def knowledge_card_avoid_terms(card: dict[str, Any]) -> list[str]:
+    return _coerce_str_list(card.get("avoid_terms"), max_items=8, max_chars=40)
+
+
+def _parse_knowledge_cards_structured_llm(
+    text: str,
+    expected_keys: list[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    try:
+        data = jsonutil.parse_json_lenient(text)
+    except (json.JSONDecodeError, ValueError):
+        return {}
+    if isinstance(data, dict) and isinstance(data.get("cards"), list):
+        rows = data["cards"]
+    elif isinstance(data, list):
+        rows = data
+    else:
+        return {}
+    expected = [k for k in (expected_keys or []) if k]
+    expected_set = set(expected)
+    parsed: dict[str, dict[str, Any]] = {}
+    for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        ent = str(row.get("entity") or row.get("term") or "").strip()
+        card = _normalize_card_struct(ent, row)
+        if not card.get("markdown"):
+            continue
+        if ent and (not expected_set or ent in expected_set):
+            parsed[ent] = card
+            continue
+        if idx < len(expected) and expected[idx] not in parsed:
+            parsed[expected[idx]] = _normalize_card_struct(expected[idx], row)
+    return parsed
+
 async def knowledge_card(
     ehr: str,
     entity: str,
@@ -454,6 +570,41 @@ async def knowledge_card(
         f"- ICD retrieval direction: use the normalized term and available EHR context for candidate retrieval."
     )
 
+
+
+async def knowledge_card_structured(
+    ehr: str,
+    entity: str,
+    *,
+    retrieved_context: str | None = None,
+) -> dict[str, Any]:
+    key = (entity or "").strip()
+    if not key:
+        return _normalize_card_struct("", {})
+    excerpt = ehr[:1200]
+    s = get_settings()
+    ctx = (retrieved_context or "").strip() or _RAG_NONE_PLACEHOLDER
+    user_prompt = prompts.KNOWLEDGE_CARDS_BATCH_V1.format(
+        ehr_excerpt=excerpt,
+        entities_json=json.dumps([key], ensure_ascii=False),
+        per_entity_retrieved_context_json=json.dumps({key: ctx}, ensure_ascii=False),
+    )
+    raw = await openai_client.chat_completion_text(
+        _with_system(user_prompt),
+        stream=s.llm_json_use_stream,
+        temperature=0.25,
+        thinking=bool(getattr(s, "knowledge_card_llm_thinking", False)),
+    )
+    parsed = _parse_knowledge_cards_structured_llm(raw, [key])
+    card = parsed.get(key)
+    if card and card.get("markdown"):
+        return card
+    md = (
+        f"## {key}\n\n"
+        f"- EHR context: {excerpt[:240]}\n"
+        f"- ICD retrieval direction: use the normalized term and available EHR context for candidate retrieval."
+    )
+    return _normalize_card_struct(key, {"markdown": md, "keyword_queries": [key], "semantic_query": key})
 
 async def knowledge_cards_batch(ehr: str, entity_keys: list[str]) -> dict[str, str]:
     """一次 LLM 生成多张知识卡；RAG 批量编码；解析失败或缺实体时回退单卡 knowledge_card。"""
@@ -494,7 +645,7 @@ async def knowledge_cards_batch(ehr: str, entity_keys: list[str]) -> dict[str, s
 
     payload_ctx = json.dumps(ctx_map, ensure_ascii=False)
     if len(payload_ctx) > 28000:
-        payload_ctx = payload_ctx[:28000] + "\n…（ per-entity 检索文本已截断）"
+        payload_ctx = payload_ctx[:28000] + "\n...<per-entity context truncated>"
 
     user_prompt = prompts.KNOWLEDGE_CARDS_BATCH_V1.format(
         ehr_excerpt=excerpt,
@@ -534,6 +685,74 @@ async def knowledge_cards_batch(ehr: str, entity_keys: list[str]) -> dict[str, s
     )
     return out
 
+
+
+async def knowledge_cards_batch_structured(ehr: str, entity_keys: list[str]) -> dict[str, dict[str, Any]]:
+    """Generate structured cards; markdown is display-only and not an ICD retrieval query."""
+    keys = list(dict.fromkeys(k.strip() for k in entity_keys if (k or "").strip()))
+    if not keys:
+        return {}
+    excerpt = ehr[:1200]
+    s = get_settings()
+    url = (s.medical_kb_pg_url or "").strip()
+    top_k = max(0, int(s.medical_kb_top_k))
+    total_t0 = time.perf_counter()
+    rag_elapsed = 0.0
+    if url and top_k > 0:
+        src = (s.medical_kb_source or "").strip() or None
+        dg = (s.medical_kb_disease_group or "").strip() or None
+        loop = asyncio.get_running_loop()
+        rag_t0 = time.perf_counter()
+        ctx_map = await loop.run_in_executor(
+            None,
+            functools.partial(
+                _knowledge_cards_batch_sync_rag_blocks,
+                excerpt,
+                keys,
+                db_url=url,
+                top_k=top_k,
+                source=src,
+                disease_group=dg,
+            ),
+        )
+        rag_elapsed = time.perf_counter() - rag_t0
+        print(f"[timing] krc.rag.await entities={len(keys)} elapsed={rag_elapsed:.3f}s", flush=True)
+    else:
+        ctx_map = {k: _RAG_NONE_PLACEHOLDER for k in keys}
+
+    payload_ctx = json.dumps(ctx_map, ensure_ascii=False)
+    if len(payload_ctx) > 28000:
+        payload_ctx = payload_ctx[:28000] + "\n...<per-entity context truncated>"
+
+    user_prompt = prompts.KNOWLEDGE_CARDS_BATCH_V1.format(
+        ehr_excerpt=excerpt,
+        entities_json=json.dumps(keys, ensure_ascii=False),
+        per_entity_retrieved_context_json=payload_ctx,
+    )
+    llm_t0 = time.perf_counter()
+    raw = await openai_client.chat_completion_text(
+        _with_system(user_prompt),
+        stream=s.llm_json_use_stream,
+        temperature=0.25,
+        thinking=bool(getattr(s, "knowledge_card_llm_thinking", False)),
+    )
+    llm_elapsed = time.perf_counter() - llm_t0
+    print(f"[timing] krc.llm_generate entities={len(keys)} elapsed={llm_elapsed:.3f}s", flush=True)
+    by_entity = _parse_knowledge_cards_structured_llm(raw, keys)
+    out: dict[str, dict[str, Any]] = {}
+    for k in keys:
+        card = by_entity.get(k)
+        if card and card.get("markdown"):
+            out[k] = card
+    for k in [k for k in keys if k not in out]:
+        fallback_t0 = time.perf_counter()
+        out[k] = await knowledge_card_structured(ehr, k, retrieved_context=ctx_map.get(k))
+        print(f"[timing] krc.llm_fallback entity={k!r} elapsed={time.perf_counter() - fallback_t0:.3f}s", flush=True)
+    print(
+        f"[timing] krc.total entities={len(keys)} rag={rag_elapsed:.3f}s llm_generate={llm_elapsed:.3f}s elapsed={time.perf_counter() - total_t0:.3f}s",
+        flush=True,
+    )
+    return out
 
 async def knowledge_cards_stream(ehr: str, entity_keys: list[str]):
     """Generate cards per entity concurrently and yield each card as soon as it is ready."""
@@ -577,21 +796,21 @@ async def knowledge_cards_stream(ehr: str, entity_keys: list[str]):
     )
     sem = asyncio.Semaphore(max_workers)
 
-    async def _generate_one(key: str) -> tuple[str, str]:
+    async def _generate_one(key: str) -> tuple[str, dict[str, Any]]:
         async with sem:
             llm_t0 = time.perf_counter()
-            md = await knowledge_card(ehr, key, retrieved_context=ctx_map.get(key))
+            card = await knowledge_card_structured(ehr, key, retrieved_context=ctx_map.get(key))
             print(
                 f"[timing] krc.llm_card entity={key!r} elapsed={time.perf_counter() - llm_t0:.3f}s",
                 flush=True,
             )
-            return key, md
+            return key, card
 
     tasks = [asyncio.create_task(_generate_one(k)) for k in keys]
     try:
         for fut in asyncio.as_completed(tasks):
-            key, md = await fut
-            yield key, md
+            key, card = await fut
+            yield key, card
     finally:
         for task in tasks:
             if not task.done():
