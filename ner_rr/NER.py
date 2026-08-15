@@ -13,7 +13,7 @@ from modelscope.utils.constant import Tasks
 
 _PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR_NAME = "nlp_raner_named-entity-recognition_chinese-base-cmeee"
-MODEL_PATH = "/home/a1002/model/nlp_raner_named-entity-recognition_chinese-base-cmeee"
+MODEL_PATH = "D:/develop/code/medical/medical_ehr_icd/models/nlp_raner_named-entity-recognition_chinese-base-cmeee"
 MAX_SEGMENT_CHARS = 240
 _STRONG_BREAK_CHARS = set("。！？；;.!?\n")
 _WEAK_BREAK_CHARS = set("，、, ")
@@ -80,8 +80,8 @@ def _resolve_model_source() -> str:
     if os.path.isdir(MODEL_PATH):
         return MODEL_PATH
     raise FileNotFoundError(
-        "未找到本地预训练模型。请将 "
-        f"{MODEL_DIR_NAME} 放到 /home/a1002/model 文件夹下。"
+        "未找到本地预训练模型。请确认 NER 模型目录存在："
+        f"{MODEL_PATH}"
     )
 
 

@@ -43,6 +43,57 @@ def _query_map(state: dict) -> dict[str, float]:
     return dict(icd_retrieval.build_weighted_queries(state, max_queries=50))
 
 
+def test_card_bm25_queries_are_limited_to_dis_sym_entities(monkeypatch):
+    _install_settings(monkeypatch, _settings())
+    state = {
+        "normalized": [
+            {"raw": "diabetes", "normalized": "type2 diabetes", "type": "dis"},
+            {"raw": "pain", "normalized": "chest pain", "type": "symptom"},
+            {"raw": "glucose", "normalized": "blood glucose test", "type": "check"},
+            {"raw": "insulin", "normalized": "insulin therapy", "type": "treatment"},
+        ],
+        "knowledge_card_keyword_queries": {
+            "type2 diabetes": [("diabetes mellitus", 1.0), ("type2 diabetes no complication", 0.7)],
+            "chest pain": [("chest pain", 1.0)],
+            "blood glucose test": [("blood glucose abnormal", 1.0)],
+            "insulin therapy": [("insulin treatment", 1.0)],
+            "manual extra card": [("should not enter", 1.0)],
+        },
+    }
+
+    queries = dict(icd_retrieval.build_card_bm25_queries(state))
+
+    assert queries == {
+        "diabetes mellitus": pytest.approx(1.0),
+        "type2 diabetes no complication": pytest.approx(0.7),
+        "chest pain": pytest.approx(1.0),
+    }
+
+
+def test_card_semantic_queries_are_limited_to_dis_sym_entities(monkeypatch):
+    _install_settings(monkeypatch, _settings(icd_card_semantic_weight=0.4))
+    state = {
+        "normalized": [
+            {"raw": "diabetes", "normalized": "type2 diabetes", "type": "disease"},
+            {"raw": "pain", "normalized": "chest pain", "type": "sym"},
+            {"raw": "ct", "normalized": "chest ct", "type": "check"},
+        ],
+        "knowledge_card_semantic_queries": {
+            "type2 diabetes": "confirmed type2 diabetes diagnosis",
+            "chest pain": "patient has chest pain symptom",
+            "chest ct": "chest ct imaging abnormality",
+            "manual extra card": "should not enter semantic retrieval",
+        },
+    }
+
+    queries = dict(icd_retrieval.build_rag_queries_from_knowledge_cards(state, max_queries=50))
+
+    assert queries == {
+        "confirmed type2 diabetes diagnosis": pytest.approx(0.4),
+        "patient has chest pain symptom": pytest.approx(0.4),
+    }
+
+
 def test_csv_queries_only_use_raw_and_normalized_entities(monkeypatch):
     settings = _settings(icd_bm25_dis_weight=1.4, icd_bm25_raw_weight=0.75)
     _install_settings(monkeypatch, settings)

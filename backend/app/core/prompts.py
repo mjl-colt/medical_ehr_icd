@@ -61,41 +61,40 @@ NER 暂时按否定规则过滤的候选：
 {negated_entities_json}
 """
 
-KNOWLEDGE_CARDS_BATCH_V1 = """You are an ICD coding retrieval knowledge-card generator.
+KNOWLEDGE_CARDS_BATCH_V1 = """你是 ICD 编码检索知识卡片生成器。
 
-Use the EHR excerpt, the entity list, and the retrieved medical context for each entity to generate one structured card per entity for downstream ICD retrieval.
+请根据 EHR 片段、实体列表、以及每个实体检索到的医学知识上下文，为每个实体生成结构化知识卡片，用于后续 ICD 召回。
 
-Field definitions:
-- `markdown`: display-only knowledge card for frontend and downstream LLM reading. It must not be used directly as an ICD retrieval query.
-- `keyword_queries`: short BM25 / keyword-retrieval phrases. They should be close to ICD names or diagnosis phrases. Max 8 items.
-- `modifier_queries`: short BM25 / keyword-retrieval phrases in the form of disease plus explicit EHR modifiers, such as complication, body site, acute/chronic status, cause, subtype, or severity. Max 8 items.
-- `semantic_query`: one complete FAISS / semantic-retrieval description. It should combine the entity with explicit EHR evidence and state the ICD retrieval direction.
-- `avoid_terms`: terms used only to mark low-relevance candidates. They are not retrieval queries. Include only unsupported or excluded directions from the EHR context.
+字段含义：
+- `markdown`：给前端展示和下游 LLM 阅读的知识卡片，不直接参与 ICD 召回。
+- `keyword_queries`：用于 BM25/关键词召回的短查询词，必须贴近 ICD 名称或诊断短语，最多 8 条。
+- `modifier_queries`：用于 BM25/关键词召回的限定短语，格式倾向于“疾病 + EHR 中明确限定词”，例如并发症、部位、急慢性、病因、分型、程度，最多 8 条。
+- `semantic_query`：用于 FAISS/语义召回的一段完整检索描述，应结合 EHR 证据说明 ICD 召回方向。
+- `avoid_terms`：用于标记低相关候选，不作为检索词；只能放 EHR 中未明确支持或需要排除的方向。
 
-Rules:
-1) Use only explicit EHR evidence and the provided medical context. Do not invent diagnoses, complications, sites, causes, or subtypes.
-2) `semantic_query` may be more complete than short phrases, but keep it conservative and do not broaden to unconfirmed complications or diseases.
-3) Do not put instruction-like text such as "focus on", "consider", or "related codes" into `keyword_queries`, `modifier_queries`, or `semantic_query`.
-4) If evidence is limited, keep `semantic_query` centered on the entity itself and explicit EHR descriptions.
-5) `keyword_queries` must include at least the normalized entity itself. `modifier_queries` may be an empty array if no explicit modifier exists.
-6) `entity` must exactly match the input entity string.
-7) Write `markdown`, `keyword_queries`, `modifier_queries`, `semantic_query`, and `avoid_terms` in the same language as the EHR/entity whenever possible.
+规则：
+1) 只能基于 EHR 明确证据和给定医学上下文生成，不要臆造诊断、并发症、部位或病因。
+2) `semantic_query` 可以比短语更完整，但必须克制，避免泛化到未确认并发症或未确认疾病。
+3) 不要把“应关注、考虑、相关编码”等指令性句子放入 `keyword_queries`、`modifier_queries` 或 `semantic_query`。
+4) 如果证据不足，`semantic_query` 只围绕实体本身和 EHR 中明确描述。
+5) `keyword_queries` 至少包含规范化实体本身；`modifier_queries` 没有明确限定词时可为空数组。
+6) `entity` 必须与输入实体字符串一致。
+7) `markdown`、`keyword_queries`、`modifier_queries`、`semantic_query`、`avoid_terms` 应尽量使用与 EHR/实体相同的语言。
 
-Output requirements:
-Return valid JSON only. Do not return Markdown fences or explanatory text.
-JSON schema example:
-{{"cards":[{{"entity":"input entity","markdown":"display knowledge card","keyword_queries":["entity or ICD phrase"],"modifier_queries":["entity plus explicit modifier"],"semantic_query":"semantic retrieval description grounded in EHR evidence","avoid_terms":["unsupported direction"]}}]}}
+输出要求：
+只输出合法 JSON，不要输出 Markdown 代码块或解释文字。
+JSON schema 示例：
+{{"cards":[{{"entity":"输入实体原文","markdown":"展示用知识卡片","keyword_queries":["实体或ICD短语"],"modifier_queries":["实体+明确限定词"],"semantic_query":"结合EHR证据的语义检索描述","avoid_terms":["未证实方向"]}}]}}
 
-EHR excerpt:
+EHR 片段：
 {ehr_excerpt}
 
-Entity list JSON. Generate one card for each entity:
+实体列表 JSON（必须逐个生成）：
 {entities_json}
 
-Per-entity retrieved medical context JSON, entity -> context:
+每个实体的医学知识上下文 JSON（实体 -> 上下文）：
 {per_entity_retrieved_context_json}
 """
-
 # ===== 粗排提示词（分组LLM组内排序）=====
 
 COARSE_RANK_V1 = """你是 ICD-10 编码初审员。阅读 EHR 与候选编码，按临床相关性降序排序。

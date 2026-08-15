@@ -163,10 +163,11 @@ async def run_icd_pipeline(ehr_text: str) -> AsyncGenerator[Dict[str, Any], None
                         card_keys.append(card_key)
                 unique = list(dict.fromkeys(card_keys))
                 if unique:
-                    async for ent, card in pipeline_llm.knowledge_cards_stream(state["ehr_text"], unique):
+                    structured_cards = await pipeline_llm.knowledge_cards_batch_structured(state["ehr_text"], unique)
+                    for ent in unique:
+                        card = structured_cards.get(ent) or {}
                         md = str(card.get("markdown") or "")
                         cards[ent] = md
-                        structured_cards[ent] = card
                         keyword_queries[ent] = pipeline_llm.knowledge_card_keyword_queries(ent, card)
                         semantic_queries[ent] = pipeline_llm.knowledge_card_semantic_query(ent, card)
                         avoid_terms[ent] = pipeline_llm.knowledge_card_avoid_terms(card)

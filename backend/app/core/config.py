@@ -16,9 +16,9 @@ class Settings(BaseSettings):
 
     # DeepSeek / OpenAI 兼容：与官方 SDK 一致，默认 DeepSeek
     llm_base_url: str = "https://api.deepseek.com"
-    llm_api_key: str = ""
+    llm_api_key: str = "sk-b445979043ce416fb9b79c16708f4690"
     # 可选：与官方示例一致的环境变量名
-    deepseek_api_key: str = ""
+    deepseek_api_key: str = "sk-b445979043ce416fb9b79c16708f4690"
     llm_model: str = "deepseek-v4-pro"
 
     # DeepSeek 思考链（与官方 extra_body + reasoning_effort 对齐；若接口报错会自动降级重试）
@@ -36,7 +36,7 @@ class Settings(BaseSettings):
     # ICD-10 CSV；相对路径相对于 backend 目录。空则优先 app/data/icd10.csv，否则 icd10_sample.csv
     icd_data_file: str = ""
     # ICD 语义检索（FAISS + sentence-transformers）；默认关闭，避免无索引/torch 环境报错
-    icd_rag_enabled: bool = False
+    icd_rag_enabled: bool = True
     # 显式消融模式优先；auto 保持旧 ICD_RAG_ENABLED 兼容语义
     icd_retrieval_mode: Literal["auto", "csv", "rag", "dual"] = "auto"
     icd_rag_unavailable_policy: Literal["error", "empty", "fallback_csv"] = "fallback_csv"
@@ -67,7 +67,7 @@ class Settings(BaseSettings):
     icd_dual_bm25_weight: Annotated[float, Field(gt=0.0, le=10.0)] = 1.0
     icd_dual_rag_weight: Annotated[float, Field(gt=0.0, le=10.0)] = 0.5
     # GTE 系多语种嵌入（中文 ICD 友好）；可改为其它 HuggingFace 句向量模型
-    icd_rag_embed_model: str = "Alibaba-NLP/gte-multilingual-base"
+    icd_rag_embed_model: str = "D:\develop\code\medical\medical_ehr_icd\models\gte-multilingual-base"
     icd_rag_top_k: Annotated[int, Field(ge=1, le=500)] = 12
     icd_rag_min_similarity: Annotated[float, Field(ge=-1.0, le=1.0)] = 0.30
     icd_rag_merge_min_score: Annotated[float, Field(ge=0.0, le=1.0)] = 0.12
@@ -123,13 +123,13 @@ class Settings(BaseSettings):
     medical_kb_candidate_top_k: int = 12
     medical_kb_rag_parallel_workers: int = 4
     medical_kb_rerank_enabled: bool = False
-    medical_kb_rerank_model_name: str = "D:/develop/code/medical_ehr_icd/models/bge-reranker-v2-m3"
+    medical_kb_rerank_model_name: str = "D:/develop/code/medical/medical_ehr_icd/models/bge-reranker-v2-m3"
     medical_kb_rerank_min_score: float = 0.0
     medical_kb_rerank_batch_size: int = 12
     medical_kb_rrf_k: int = 60
     knowledge_card_llm_thinking: bool = False
     knowledge_card_llm_parallel_workers: int = 3
-    bge_m3_model_name: str = "D:/develop/code/medical_ehr_icd/models/bge-m3"
+    bge_m3_model_name: str = "D:/develop/code/medical/medical_ehr_icd/models/bge-m3"
     bge_m3_use_fp16: bool = False
     bge_m3_max_length: int = 512
 

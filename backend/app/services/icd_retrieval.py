@@ -51,6 +51,21 @@ def _prepare_csv_entities(
     return selected
 
 
+def _allowed_icd_entity_keys(state: Mapping[str, Any]) -> set[str]:
+    """Knowledge-card retrieval fields are trusted only for dis/sym normalized entities."""
+    keys: set[str] = set()
+    for item in state.get("normalized") or []:
+        if not isinstance(item, Mapping):
+            continue
+        entity_type = _ENTITY_TYPE_ALIASES.get(str(item.get("type") or "").strip().lower())
+        if entity_type is None:
+            continue
+        key = str(item.get("normalized") or item.get("raw") or "").strip()
+        if key:
+            keys.add(key)
+    return keys
+
+
 async def _run_sync_in_thread(function, *args):
     if hasattr(asyncio, "to_thread"):
         return await asyncio.to_thread(function, *args)
@@ -107,7 +122,18 @@ def _iter_card_query_rows(value: Any) -> List[Tuple[str, float]]:
 
 
 def build_card_bm25_queries(state: Mapping[str, Any]) -> List[Tuple[str, float]]:
-    return _iter_card_query_rows(state.get("knowledge_card_keyword_queries") or {})
+    allowed = _allowed_icd_entity_keys(state)
+    if not allowed:
+        return []
+    card_queries = state.get("knowledge_card_keyword_queries") or {}
+    if not isinstance(card_queries, Mapping):
+        return []
+    filtered = {
+        str(entity or "").strip(): value
+        for entity, value in card_queries.items()
+        if str(entity or "").strip() in allowed
+    }
+    return _iter_card_query_rows(filtered)
 
 
 def _dedupe_weighted_queries(
@@ -164,11 +190,16 @@ def build_rag_queries_from_knowledge_cards(
     RAG queries come only from structured knowledge-card semantic_query values.
     keyword_queries / modifier_queries go to BM25; markdown and avoid_terms are not retrieval queries.
     """
+    allowed = _allowed_icd_entity_keys(state)
+    if not allowed:
+        return []
     semantic_queries = state.get("knowledge_card_semantic_queries") or {}
     semantic_weight = float(getattr(get_settings(), "icd_card_semantic_weight", 0.5))
     semantic_out: List[Tuple[str, float]] = []
     if isinstance(semantic_queries, Mapping):
-        for query in semantic_queries.values():
+        for entity, query in semantic_queries.items():
+            if str(entity or "").strip() not in allowed:
+                continue
             q = " ".join(str(query or "").split()).strip()
             if len(q) >= 4:
                 semantic_out.append((q[:1000], semantic_weight))
