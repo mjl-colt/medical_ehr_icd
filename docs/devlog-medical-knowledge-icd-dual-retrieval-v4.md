@@ -555,3 +555,51 @@ V4 提示词/结构化卡 + 配置边界：34 passed
 5. **分数语义必须区分**：BM25 relative、cosine、RRF、专家 score 和仲裁 confidence 不可互相当作概率；
 6. **未来前端**：优先实现 semantic 描述 + keyword chips，检索 trace 放入调试抽屉；
 7. **最终环境验收**：安装完整 requirements 或使用项目目标 Python 3.11 后，再运行排除手工 HTTP 脚本的全套 pytest；需要端到端 SSE 验收时，先启动后端服务再单独运行该联调脚本。
+
+## 18. V4.1：排序全阶段疾病描述契约
+
+### 18.1 统一契约
+
+粗排、三专家精排和仲裁三个 LLM 阶段的输入与输出均显式携带完整 ICD code 及其规范疾病描述 name：
+
+```json
+{
+  "code": "Z41.100x007",
+  "name": "眉凹陷整形"
+}
+```
+
+各阶段 schema：
+
+| 阶段 | 输入候选/排名 | LLM 输出 | 服务端输出 |
+|---|---|---|---|
+| 粗排 | `code/name` | `code/name/score` | `code/name/score` |
+| 三专家 | `code/name` | `code/name/score` | `code/name/score` |
+| 仲裁 | 三份 `code/name/score` | `code/name/confidence/evidence` | `code/name/confidence/reason` |
+
+### 18.2 规范名称安全边界
+
+LLM 必须回显 name，以便提示词和中间结构始终可读，但模型输出的 name 不作为可信数据：
+
+1. 粗排按 code 从当前组候选恢复规范 name；
+2. 三专家按 code 从共同候选池恢复规范 name；
+3. 仲裁按 code 从三专家候选并集恢复规范 name；
+4. 即使模型改写、串码或虚构 name，下游收到的仍是该 code 原始候选中的规范描述；
+5. 固定 `rank` 和 `final` SSE shape 不变，`evidence` 继续映射为 `reason`。
+
+### 18.3 提示词变化
+
+- `COARSE_RANK_V3` 输出改为 `code/name/score`；
+- 三个 `*_RANK_V3` 输出均改为完整的 `code/name/score` 列表；
+- `COORDINATOR_CODES_V3` 的三份输入排名均含 `code/name/score`，输出改为 `code/name/confidence/evidence`；
+- 所有提示词明确要求 name 原样复制对应 code 的规范疾病描述，不得改写或错配；
+- few-shot 同步展示 code/name 组合，其中粗排使用 `Z41.100x007, 眉凹陷整形` 示例。
+
+### 18.4 V4.1 测试结果
+
+```text
+疾病描述契约专项：8 passed
+粗排、提示词、三专家、仲裁及消融关联回归：72 passed
+```
+
+专项测试覆盖：三个阶段输入和输出的 name 字段、错误 LLM name 的规范覆盖、仲裁三份排名中的 name、fallback name 以及固定评分结构兼容。

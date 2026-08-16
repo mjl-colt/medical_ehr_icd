@@ -587,7 +587,16 @@ def validate_llm_rank_result(
         except (TypeError, ValueError):
             sc = 0.5
         sc = max(0.0, min(1.0, sc))
-        validated.append({**ref, "code": code, "name": str(item.get("name") or ref.get("name") or code), "score": sc})
+        # LLM 只负责选择和评分；疾病描述必须以当前候选池为唯一可信来源，
+        # 防止模型改写 name 或把另一个 code 的描述串入当前结果。
+        validated.append(
+            {
+                **ref,
+                "code": code,
+                "name": str(ref.get("name") or code),
+                "score": sc,
+            },
+        )
 
     if not validated:
         return candidates[:top_k]

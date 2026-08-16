@@ -166,7 +166,10 @@ async def _rank_all_candidates_v3(
     for attempt in range(attempts + 1):
         current_prompt = prompt
         if attempt:
-            current_prompt += "\n上次输出缺项或格式错误。请输出全部候选，每个code恰好一次。"
+            current_prompt += (
+                "\n上次输出缺项或格式错误。请输出全部候选，每个code恰好一次，"
+                "并原样携带该code对应的规范疾病描述name。"
+            )
         data = await llm_json_from_user_prompt(current_prompt)
         last_rows, complete = _rank_rows_from_data(data, candidates)
         if complete:
@@ -1326,7 +1329,13 @@ async def coordinator_codes(
                     score = float(row.get("score", 0.0))
                 except (TypeError, ValueError):
                     score = 0.0
-                compact.append({"code": code, "score": max(0.0, min(1.0, score))})
+                compact.append(
+                    {
+                        "code": code,
+                        "name": str(row.get("name") or code),
+                        "score": max(0.0, min(1.0, score)),
+                    },
+                )
             return compact
 
         payload = {
@@ -1343,7 +1352,10 @@ async def coordinator_codes(
         for attempt in range(attempts + 1):
             current_prompt = prompt
             if attempt:
-                current_prompt += "\n上次输出不合法。请只输出候选并集内1～7条合法JSON。"
+                current_prompt += (
+                    "\n上次输出不合法。请只输出候选并集内1～7条合法JSON，"
+                    "每项原样携带code对应的规范疾病描述name。"
+                )
             data = await llm_json_from_user_prompt(current_prompt, temperature=0.1)
             codes = data.get("codes") if isinstance(data, dict) else None
             if isinstance(codes, list) and codes:
