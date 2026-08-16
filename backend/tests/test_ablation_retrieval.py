@@ -197,8 +197,16 @@ async def test_retrieval_mode_dispatch(monkeypatch, mode, csv_calls, rag_calls):
 
     monkeypatch.setattr("app.core.config.get_settings", lambda: S())
     monkeypatch.setattr(icd_retrieval.icd_catalog, "search_icd_weighted", csv_search)
-    monkeypatch.setattr(icd_retrieval, "build_weighted_queries", lambda state, max_queries=None: [("糖尿病", 1.0)])
-    monkeypatch.setattr(icd_retrieval, "build_rag_queries_from_knowledge_cards", lambda state, max_queries: [("card", 1.0)])
+    monkeypatch.setattr(
+        icd_retrieval,
+        "build_csv_query_specs",
+        lambda state: [{"text": "糖尿病", "weight": 1.0, "source": "normalized"}],
+    )
+    monkeypatch.setattr(
+        icd_retrieval,
+        "build_rag_query_specs",
+        lambda state: [{"text": "card", "weight": 1.0, "source": "semantic"}],
+    )
     monkeypatch.setattr(icd_retrieval, "_get_rag_engine", lambda: Rag)
 
     rows = await icd_retrieval.retrieve_candidates(
@@ -232,7 +240,11 @@ async def test_retrieval_records_sidecar_without_changing_candidate_shape(monkey
 
     monkeypatch.setattr("app.core.config.get_settings", lambda: S())
     monkeypatch.setattr(icd_retrieval.icd_catalog, "search_icd_weighted", lambda *a, **k: [_candidate("A", 0.8)])
-    monkeypatch.setattr(icd_retrieval, "build_weighted_queries", lambda state, max_queries=None: [("糖尿病", 1.0)])
+    monkeypatch.setattr(
+        icd_retrieval,
+        "build_csv_query_specs",
+        lambda state: [{"text": "糖尿病", "weight": 1.0, "source": "normalized"}],
+    )
 
     with experiment_recorder() as recorder:
         rows = await icd_retrieval.retrieve_candidates(
@@ -281,7 +293,11 @@ async def test_rag_fallback_csv_policy_runs_csv_when_index_unavailable(monkeypat
     monkeypatch.setattr("app.core.config.get_settings", lambda: S())
     monkeypatch.setattr(icd_retrieval, "_get_rag_engine", lambda: Rag)
     monkeypatch.setattr(icd_retrieval.icd_catalog, "search_icd_weighted", csv_search)
-    monkeypatch.setattr(icd_retrieval, "build_weighted_queries", lambda state, max_queries=None: [("糖尿病", 1.0)])
+    monkeypatch.setattr(
+        icd_retrieval,
+        "build_csv_query_specs",
+        lambda state: [{"text": "糖尿病", "weight": 1.0, "source": "normalized"}],
+    )
 
     rows = await icd_retrieval.retrieve_candidates(
         {

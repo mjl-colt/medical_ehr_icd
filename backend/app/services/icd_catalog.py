@@ -208,6 +208,7 @@ class _QueryVariant:
     text: str
     weight: float
     kind: str
+    sources: Tuple[str, ...] = tuple()
 
 
 @dataclass(frozen=True)
@@ -245,7 +246,9 @@ def _variant_hits(
     eligible: list[tuple[int, float, float, bool]] = []
     for row_index, raw_score in enumerate(raw_scores):
         if row_index in exact_indices:
-            relative = raw_score / top_score if top_score > 0.0 and raw_score > 0.0 else 0.0
+            # 极小语料中 BM25Okapi 的 IDF 可能为0或负数；精确疾病名称
+            # 仍应视为该查询的最强文本匹配。
+            relative = raw_score / top_score if top_score > 0.0 and raw_score > 0.0 else 1.0
             if (min_bm25_score > 0.0 and raw_score < min_bm25_score) or (
                 min_relative_score > 0.0 and relative < min_relative_score
             ):
@@ -290,21 +293,18 @@ def _search_entity_groups(
     k1: float,
     b: float,
 ) -> List[Dict[str, Any]]:
-    if not groups or max_total <= 0:
+    # V4 不使用全局候选池上限；max_total 仅保留为历史调用兼容参数。
+    _ = max_total, entity_rrf_k
+    if not groups:
         return []
     index = _active_bm25_index(k1=k1, b=b)
     if not index.rows:
         return []
-
-    rrf_k = max(1, int(entity_rrf_k))
     candidates: Dict[str, Dict[str, Any]] = {}
-    theoretical_max = 0.0
 
-    for group_index, group in enumerate(groups):
+    for group in groups:
         if group.type_weight <= 0.0 or not group.variants:
             continue
-        entity_hits: Dict[str, Dict[str, Any]] = {}
-
         for variant in group.variants:
             if variant.weight <= 0.0:
                 continue
@@ -316,95 +316,76 @@ def _search_entity_groups(
                 min_relative_score=max(0.0, min(1.0, float(min_relative_score))),
             )
             for hit in hits:
-                rank = int(hit["rank"])
                 row = index.rows[int(hit["row_index"])]
                 code = str(row.get("code") or "").strip()
                 if not code:
                     continue
-                variant_rrf = variant.weight / (rrf_k + rank)
-                current = entity_hits.get(code)
+                sources = list(variant.sources or (variant.kind,))
                 trace = {
                     "query": variant.text,
                     "kind": variant.kind,
-                    "weight": variant.weight,
-                    "rank": rank,
+                    "sources": sources,
+                    "rank": int(hit["rank"]),
                     "raw_score": float(hit["raw_score"]),
                     "relative_score": float(hit["relative_score"]),
                     "exact": bool(hit["exact"]),
                 }
+                current = candidates.get(code)
                 if current is None:
-                    entity_hits[code] = {
+                    candidates[code] = {
                         "row": row,
-                        "entity_rrf": variant_rrf,
                         "best": trace,
                         "traces": [trace],
+                        "entity": group.entity,
+                        "entity_type": group.entity_type,
                     }
                 else:
                     current["traces"].append(trace)
-                    if variant_rrf > float(current["entity_rrf"]):
-                        current["entity_rrf"] = variant_rrf
+                    best = current["best"]
+                    trace_key = (
+                        float(trace["relative_score"]),
+                        bool(trace["exact"]),
+                        float(trace["raw_score"]),
+                    )
+                    best_key = (
+                        float(best["relative_score"]),
+                        bool(best["exact"]),
+                        float(best["raw_score"]),
+                    )
+                    if trace_key > best_key:
                         current["best"] = trace
-                    elif variant_rrf == float(current["entity_rrf"]):
-                        best = current["best"]
-                        if (bool(trace["exact"]), float(trace["raw_score"])) > (
-                            bool(best["exact"]),
-                            float(best["raw_score"]),
-                        ):
-                            current["best"] = trace
+                        current["entity"] = group.entity
+                        current["entity_type"] = group.entity_type
 
-        if entity_hits:
-            theoretical_max += group.type_weight * max(v.weight for v in group.variants) / (rrf_k + 1.0)
-
-        # raw/normalized variants are alternative representations of one entity:
-        # use their maximum RRF contribution rather than double-counting them.
-        for code, entity_hit in entity_hits.items():
-            contribution = group.type_weight * float(entity_hit["entity_rrf"])
-            current = candidates.get(code)
-            best_trace = entity_hit["best"]
-            if current is None:
-                candidates[code] = {
-                    "row": entity_hit["row"],
-                    "fusion": contribution,
-                    "best_contribution": contribution,
-                    "best": best_trace,
-                    "entity": group.entity,
-                    "entity_type": group.entity_type,
-                    "type_weight": group.type_weight,
-                    "traces": list(entity_hit["traces"]),
-                    "matched_groups": {group_index},
-                }
-            else:
-                current["fusion"] += contribution
-                current["traces"].extend(entity_hit["traces"])
-                current["matched_groups"].add(group_index)
-                if contribution > float(current["best_contribution"]):
-                    current["best_contribution"] = contribution
-                    current["best"] = best_trace
-                    current["entity"] = group.entity
-                    current["entity_type"] = group.entity_type
-                    current["type_weight"] = group.type_weight
-
-    if not candidates or theoretical_max <= 0.0:
+    if not candidates:
         return []
 
     ranked = sorted(
         candidates.values(),
         key=lambda item: (
-            -float(item["fusion"]),
+            -float(item["best"]["relative_score"]),
             -int(bool(item["best"]["exact"])),
             -float(item["best"]["raw_score"]),
             str(item["row"].get("code") or ""),
         ),
     )
     output: list[Dict[str, Any]] = []
-    for item in ranked[: max(0, int(max_total))]:
+    for item in ranked:
         row = item["row"]
         best = item["best"]
-        display_score = max(0.0, min(1.0, float(item["fusion"]) / theoretical_max))
+        display_score = max(0.0, min(1.0, float(best["relative_score"])))
         query = str(best["query"])
+        all_queries = list(dict.fromkeys(str(trace["query"]) for trace in item["traces"]))
+        all_sources = list(
+            dict.fromkeys(
+                source
+                for trace in item["traces"]
+                for source in trace.get("sources") or [trace["kind"]]
+            ),
+        )
         reason = (
             f"BM25疾病名称匹配（{best['kind']}，原始分={float(best['raw_score']):.4f}，"
-            f"相对分={float(best['relative_score']):.4f}，{len(item['matched_groups'])}个实体命中）"
+            f"相对分={float(best['relative_score']):.4f}，{len(all_queries)}条查询命中）"
         )
         output.append(
             {
@@ -415,7 +396,10 @@ def _search_entity_groups(
                 "bm25_raw_score": round(float(best["raw_score"]), 6),
                 "bm25_relative_score": round(float(best["relative_score"]), 6),
                 "match_query": query[:500],
-                "match_weight": round(float(item["type_weight"]) * float(best["weight"]), 4),
+                "match_query_source": str(best["kind"]),
+                "all_match_queries": all_queries,
+                "all_match_sources": all_sources,
+                "match_weight": 1.0,
                 "match_reason": reason[:320],
                 "hit_paths": len(item["traces"]),
                 "retrieval_source": "csv",
@@ -528,20 +512,20 @@ def search_icd_weighted(
     sym_weight: float = 1.0,
     entity_rrf_k: int = 60,
 ) -> List[Dict[str, Any]]:
-    """兼容旧加权字符串查询与新的结构化实体查询。
+    """执行 V4 BM25 查询，并兼容历史 tuple/实体调用形态。
 
-    `hit_min_score` 被映射为 BM25 原始分下限；`supplement_min_score`
-    只为调用兼容而保留，BM25 不再用弱字符交集补齐候选。
+    ``query_limit`` 与 ``max_total`` 仅保留签名兼容，V4 生产路径不再
+    截断输入查询或源内去重后的候选。
     """
 
-    del supplement_min_score
-    if not weighted_queries or max_total <= 0 or query_limit <= 0:
+    del supplement_min_score, query_limit
+    if not weighted_queries:
         return []
     floor = float(hit_min_score if min_bm25_score is None else min_bm25_score)
-    limited = list(weighted_queries[: int(query_limit)])
-    first = limited[0]
-    if isinstance(first, Mapping):
-        entities = [item for item in limited if isinstance(item, Mapping)]
+    items = list(weighted_queries)
+    first = items[0]
+    if isinstance(first, Mapping) and not (first.get("text") or first.get("query")):
+        entities = [item for item in items if isinstance(item, Mapping)]
         return search_icd_entities(
             entities,
             max_total=max_total,
@@ -556,23 +540,49 @@ def search_icd_weighted(
             b=b,
         )
 
-    groups: list[_EntityQueryGroup] = []
-    for item in limited:
-        if isinstance(item, Mapping) or not isinstance(item, (tuple, list)) or len(item) < 2:
-            continue
-        text = _normalize_search_text(str(item[0] or ""))
-        weight = float(item[1])
-        if text and weight > 0.0:
-            groups.append(
-                _EntityQueryGroup(
-                    entity=text,
-                    entity_type="legacy",
-                    type_weight=weight,
-                    variants=(_QueryVariant(text, 1.0, "query"),),
+    groups_by_text: dict[str, _EntityQueryGroup] = {}
+    for item in items:
+        if isinstance(item, Mapping):
+            text = _normalize_search_text(str(item.get("text") or item.get("query") or ""))
+            try:
+                weight = float(item.get("weight", 1.0))
+            except (TypeError, ValueError):
+                weight = 1.0
+            source = str(item.get("source") or "query").strip() or "query"
+            raw_sources = item.get("sources") or [source]
+            sources = tuple(
+                dict.fromkeys(
+                    str(value).strip()
+                    for value in raw_sources
+                    if str(value).strip()
                 ),
             )
+            raw_entities = item.get("entities") or []
+            entity = next((str(value).strip() for value in raw_entities if str(value).strip()), text)
+        elif isinstance(item, (tuple, list)) and len(item) >= 2:
+            text = _normalize_search_text(str(item[0] or ""))
+            try:
+                weight = float(item[1])
+            except (TypeError, ValueError):
+                continue
+            source = "query"
+            sources = (source,)
+            entity = text
+        else:
+            continue
+        if text and weight > 0.0:
+            existing = groups_by_text.get(text)
+            merged_sources = sources
+            if existing is not None:
+                merged_sources = tuple(dict.fromkeys((*existing.variants[0].sources, *sources)))
+            groups_by_text[text] = _EntityQueryGroup(
+                entity=entity,
+                entity_type="query",
+                type_weight=1.0,
+                variants=(_QueryVariant(text, 1.0, source, merged_sources),),
+            )
     return _search_entity_groups(
-        groups,
+        list(groups_by_text.values()),
         max_total=max_total,
         per_variant_cap=per_query_cap,
         min_bm25_score=floor,

@@ -37,20 +37,24 @@ def test_merge_icd_candidate_sources_uses_rrf_and_keeps_both_sources():
     assert out[0]["rag_rank"] == 1
 
 
-def test_build_rag_queries_only_from_knowledge_cards():
-    """RAG 输入仅为知识卡，不得混入 ehr / normalized 查询串。"""
+def test_build_rag_queries_only_from_structured_semantic_queries():
+    """RAG 输入仅为结构化 semantic_query，不得混入 EHR/normalized/Markdown。"""
     state = {
         "ehr_text": "不应进入RAG的唯一标识词__EHR_ONLY__",
-        "normalized": [{"normalized": "__NORM_ONLY__", "raw": "x", "type": "disease", "source": "llm"}],
+        "normalized": [{"normalized": "慢性胃炎", "raw": "x", "type": "disease", "source": "llm"}],
         "knowledge_cards": {"慢性胃炎": "## 定义\n胃黏膜慢性炎症，与幽门螺杆菌相关。"},
+        "knowledge_card_semantic_queries": {
+            "慢性胃炎": "慢性胃炎 胃黏膜慢性炎症 幽门螺杆菌"
+        },
     }
     wq = build_rag_queries_from_knowledge_cards(state, max_queries=10)
     assert len(wq) == 1
     q0 = wq[0][0]
     assert "__EHR_ONLY__" not in q0
-    assert "__NORM_ONLY__" not in q0
     assert "慢性胃炎" in q0
-    assert "胃黏膜" in q0 or "慢性" in q0
+    assert "胃黏膜" in q0
+    assert "##" not in q0
+    assert wq[0][1] == 1.0
 
 
 def test_load_faiss_rejects_index_meta_count_mismatch(monkeypatch, tmp_path):

@@ -128,6 +128,9 @@ async def _call_ranker(role: str, ehr: str, candidates: List[Dict[str, Any]]) ->
 
 def _fine_rank_config() -> tuple[str, tuple[str, ...], tuple[str, ...]]:
     s = get_settings()
+    if str(getattr(s, "icd_pipeline_prompt_variant", "")).strip().lower() == "v3":
+        roles = ("expert", "clinician", "outpatient")
+        return "independent_parallel", roles, roles
     mode = str(getattr(s, "fine_rank_mode", "independent_parallel"))
     enabled = tuple(getattr(s, "fine_rank_agents_list", ("expert", "clinician", "outpatient")))
     if bool(getattr(s, "fast_mode", False)):

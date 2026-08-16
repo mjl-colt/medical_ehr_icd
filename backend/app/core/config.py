@@ -84,6 +84,19 @@ class Settings(BaseSettings):
     sse_ping_interval_sec: float = 15.0
     llm_prompt_variant: str = "v1"
 
+    # V4：检索与排序流水线使用独立版本开关，避免旧 .env 的 LLM_PROMPT_VARIANT
+    # 继续把生产路径锁在历史提示词。
+    icd_pipeline_prompt_variant: Literal["v1", "v2", "v3"] = "v3"
+    llm_structured_repair_attempts_v4: Annotated[int, Field(ge=0, le=1)] = 1
+    knowledge_card_batch_max_chars_v4: Annotated[int, Field(ge=36000, le=120000)] = 60000
+
+    # V4 检索参数：旧字段保留用于历史消融，生产路径读取以下明确配置。
+    icd_bm25_query_top_k_v4: Annotated[int, Field(ge=1, le=500)] = 12
+    icd_bm25_relative_threshold_v4: Annotated[float, Field(ge=0.0, le=1.0)] = 0.5
+    icd_rag_query_top_k_v4: Annotated[int, Field(ge=1, le=500)] = 5
+    icd_dual_bm25_weight_v4: Annotated[float, Field(gt=0.0, le=10.0)] = 1.0
+    icd_dual_rag_weight_v4: Annotated[float, Field(gt=0.0, le=10.0)] = 1.0
+
     # --- 粗排（分组LLM排序）---
     coarse_rank_enabled: bool = True
     coarse_rank_threshold: Annotated[int, Field(ge=0, le=500)] = 10
@@ -98,6 +111,12 @@ class Settings(BaseSettings):
     coarse_rank_random_seed: int = 0
     coarse_rank_llm_temperature: Annotated[float, Field(ge=0.0, le=2.0)] = 0.15
     coarse_rank_prompt_variant: Literal["v1", "v2_no_example", "v2_example"] = "v2_example"
+    coarse_rank_threshold_v4: Annotated[int, Field(ge=1, le=500)] = 15
+    coarse_rank_target_total_v4: Annotated[int, Field(ge=1, le=100)] = 12
+    coarse_rank_min_output_v4: Annotated[int, Field(ge=1, le=100)] = 10
+    coarse_rank_max_output_v4: Annotated[int, Field(ge=1, le=100)] = 15
+    coarse_rank_group_size_v4: Annotated[int, Field(ge=2, le=100)] = 10
+    coarse_rank_parallel_workers_v4: Annotated[int, Field(ge=1, le=32)] = 6
 
     # --- 精排消融 ---
     fine_rank_parallel: bool = True  # 旧开关：auto兼容时映射到并行/串行
@@ -110,6 +129,8 @@ class Settings(BaseSettings):
     coordinator_rrf_k: Annotated[int, Field(ge=1, le=1000)] = 60
     final_code_min: Annotated[int, Field(ge=2, le=5)] = 2
     final_code_max: Annotated[int, Field(ge=2, le=5)] = 5
+    coordinator_output_min_v4: Annotated[int, Field(ge=1, le=7)] = 1
+    coordinator_output_max_v4: Annotated[int, Field(ge=1, le=7)] = 7
 
     # --- 医学知识 RAG（PostgreSQL + pgvector + BGE-M3）；空 URL 则知识卡不走向量检索 ---
     medical_kb_pg_url: str = "postgresql://postgres:123@114.213.214.250:5432/medical_rag"
@@ -174,6 +195,12 @@ class Settings(BaseSettings):
             raise ValueError("COARSE_RANK_TOP_K 不能超过 COARSE_RANK_GROUP_SIZE")
         if self.final_code_min > self.final_code_max:
             raise ValueError("FINAL_CODE_MIN 不能超过 FINAL_CODE_MAX")
+        if self.coarse_rank_min_output_v4 > self.coarse_rank_target_total_v4:
+            raise ValueError("COARSE_RANK_MIN_OUTPUT_V4 不能超过目标输出数")
+        if self.coarse_rank_target_total_v4 > self.coarse_rank_max_output_v4:
+            raise ValueError("COARSE_RANK_TARGET_TOTAL_V4 不能超过最大输出数")
+        if self.coordinator_output_min_v4 > self.coordinator_output_max_v4:
+            raise ValueError("COORDINATOR_OUTPUT_MIN_V4 不能超过最大输出数")
         return self
 
     @property

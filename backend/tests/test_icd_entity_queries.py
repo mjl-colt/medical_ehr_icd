@@ -89,12 +89,12 @@ def test_card_semantic_queries_are_limited_to_dis_sym_entities(monkeypatch):
     queries = dict(icd_retrieval.build_rag_queries_from_knowledge_cards(state, max_queries=50))
 
     assert queries == {
-        "confirmed type2 diabetes diagnosis": pytest.approx(0.4),
-        "patient has chest pain symptom": pytest.approx(0.4),
+        "confirmed type2 diabetes diagnosis": pytest.approx(1.0),
+        "patient has chest pain symptom": pytest.approx(1.0),
     }
 
 
-def test_csv_queries_only_use_raw_and_normalized_entities(monkeypatch):
+def test_csv_queries_use_normalized_and_full_ehr_but_not_raw(monkeypatch):
     settings = _settings(icd_bm25_dis_weight=1.4, icd_bm25_raw_weight=0.75)
     _install_settings(monkeypatch, settings)
     state = {
@@ -113,8 +113,8 @@ def test_csv_queries_only_use_raw_and_normalized_entities(monkeypatch):
     queries = _query_map(state)
 
     assert queries == {
-        "运输事故的后遗症": pytest.approx(1.4),
-        "运输事故后遗症": pytest.approx(1.4 * 0.75),
+        "运输事故的后遗症": pytest.approx(1.0),
+        "__EHR_MUST_NOT_ENTER_CSV_QUERY__ 主诉：胸痛": pytest.approx(1.0),
     }
 
 
@@ -150,7 +150,7 @@ def test_entity_type_filter_accepts_only_dis_sym_and_legacy_aliases(monkeypatch)
     assert set(_query_map(state)) == {"短码疾病", "旧名疾病", "短码症状", "旧名症状"}
 
 
-def test_dis_sym_and_raw_weights_are_configurable_and_ignore_source_section(monkeypatch):
+def test_v4_csv_queries_ignore_raw_type_source_and_section_weights(monkeypatch):
     settings = _settings(
         icd_bm25_dis_weight=1.7,
         icd_bm25_sym_weight=0.6,
@@ -178,15 +178,13 @@ def test_dis_sym_and_raw_weights_are_configurable_and_ignore_source_section(monk
     }
 
     assert _query_map(state) == {
-        "2型糖尿病": pytest.approx(1.7),
-        "糖病": pytest.approx(1.7 * 0.5),
-        "胸痛": pytest.approx(0.6),
-        "胸口疼": pytest.approx(0.6 * 0.5),
+        "2型糖尿病": pytest.approx(1.0),
+        "胸痛": pytest.approx(1.0),
     }
 
 
 @pytest.mark.asyncio
-async def test_csv_retrieval_with_no_entities_returns_empty_without_ehr_fallback(monkeypatch):
+async def test_csv_retrieval_with_no_entities_uses_full_ehr_query(monkeypatch):
     _install_settings(monkeypatch, _settings())
     calls = {"weighted": 0, "legacy": 0}
 
@@ -210,8 +208,8 @@ async def test_csv_retrieval_with_no_entities_returns_empty_without_ehr_fallback
         max_total=12,
     )
 
-    assert rows == []
-    assert calls == {"weighted": 0, "legacy": 0}
+    assert rows == [{"code": "BAD", "name": "不应召回", "score": 0.9, "retrieval_source": "csv"}]
+    assert calls == {"weighted": 1, "legacy": 0}
 
 
 @pytest.mark.asyncio
@@ -251,7 +249,7 @@ async def test_csv_candidate_contract_remains_compatible(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_csv_query_limit_selects_complete_entity_groups_and_trace_matches_search(monkeypatch):
+async def test_csv_query_limit_is_ignored_and_trace_matches_unbounded_specs(monkeypatch):
     _install_settings(monkeypatch, _settings(icd_csv_query_limit=2))
     disease = {
         "raw": "糖病",
@@ -301,16 +299,14 @@ async def test_csv_query_limit_selects_complete_entity_groups_and_trace_matches_
         event for event in recorder.snapshot()["events"] if event["stage"] == "retrieval.queries"
     )
 
-    # query_limit counts de-duplicated medical concepts, not raw/normalized variants.
-    # The complete Mapping for the first occurrence of each selected group reaches BM25.
-    assert captured_entities == [disease, symptom]
-    assert query_event["payload"]["csv_queries"] == [
-        ("2型糖尿病", pytest.approx(1.5)),
-        ("糖病", pytest.approx(1.5 * 0.8)),
-        ("胸痛", pytest.approx(1.0)),
-        ("胸口疼", pytest.approx(1.0 * 0.8)),
+    assert [row["text"] for row in captured_entities] == [
+        "2型糖尿病",
+        "胸痛",
+        "高血压",
+        "不得进入CSV查询",
     ]
-    assert all("高血压" not in query for query, _ in query_event["payload"]["csv_queries"])
+    assert query_event["payload"]["csv_queries"] == captured_entities
+    assert all(float(row["weight"]) == pytest.approx(1.0) for row in captured_entities)
 
 
 @pytest.mark.asyncio
@@ -353,7 +349,7 @@ async def test_bm25_search_is_offloaded_with_asyncio_to_thread(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_csv_retrieval_with_only_invalid_entities_returns_empty(monkeypatch):
+async def test_csv_retrieval_with_only_invalid_entities_still_uses_ehr(monkeypatch):
     _install_settings(monkeypatch, _settings())
     calls = {"weighted": 0}
 
@@ -376,5 +372,5 @@ async def test_csv_retrieval_with_only_invalid_entities_returns_empty(monkeypatc
         max_total=12,
     )
 
-    assert rows == []
-    assert calls == {"weighted": 0}
+    assert rows == [{"code": "BAD", "name": "不应召回", "score": 0.9, "retrieval_source": "csv"}]
+    assert calls == {"weighted": 1}

@@ -66,6 +66,137 @@ def _allowed_icd_entity_keys(state: Mapping[str, Any]) -> set[str]:
     return keys
 
 
+def _query_text(value: Any) -> str:
+    return " ".join(str(value or "").split()).strip()
+
+
+def _is_kept_entity(item: Mapping[str, Any]) -> bool:
+    value = item.get("keep", True)
+    if isinstance(value, str):
+        return value.strip().lower() not in {"false", "0", "no", "否"}
+    return bool(value)
+
+
+def _append_query_spec(
+    rows: List[Dict[str, Any]],
+    by_key: Dict[str, Dict[str, Any]],
+    *,
+    text: Any,
+    source: str,
+    entity: str = "",
+) -> None:
+    query = _query_text(text)
+    if not query:
+        return
+    key = query.casefold()
+    existing = by_key.get(key)
+    if existing is None:
+        existing = {
+            "text": query,
+            "weight": 1.0,
+            "source": source,
+            "sources": [source],
+            "entities": [entity] if entity else [],
+        }
+        by_key[key] = existing
+        rows.append(existing)
+        return
+    if source not in existing["sources"]:
+        existing["sources"].append(source)
+    if entity and entity not in existing["entities"]:
+        existing["entities"].append(entity)
+
+
+def _iter_query_texts(value: Any) -> List[str]:
+    if isinstance(value, str):
+        text = _query_text(value)
+        return [text] if text else []
+    if isinstance(value, Mapping):
+        out: List[str] = []
+        for item in value.values():
+            out.extend(_iter_query_texts(item))
+        return out
+    if isinstance(value, tuple) and value:
+        text = _query_text(value[0])
+        return [text] if text else []
+    if isinstance(value, list):
+        out = []
+        for item in value:
+            out.extend(_iter_query_texts(item))
+        return out
+    return []
+
+
+def build_csv_query_specs(state: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """构造 V4 CSV 查询：normalized、知识增强关键词、完整 EHR；无数量截断。"""
+    rows: List[Dict[str, Any]] = []
+    by_key: Dict[str, Dict[str, Any]] = {}
+    allowed_entities: set[str] = set()
+
+    for item in state.get("normalized") or []:
+        if not isinstance(item, Mapping) or not _is_kept_entity(item):
+            continue
+        entity_type = _ENTITY_TYPE_ALIASES.get(str(item.get("type") or "").strip().lower())
+        if entity_type is None:
+            continue
+        normalized = _query_text(item.get("normalized"))
+        if not normalized:
+            continue
+        allowed_entities.add(normalized)
+        _append_query_spec(
+            rows,
+            by_key,
+            text=normalized,
+            source="normalized",
+            entity=normalized,
+        )
+
+    card_queries = state.get("knowledge_card_keyword_queries") or {}
+    if isinstance(card_queries, Mapping):
+        for entity, value in card_queries.items():
+            entity_key = _query_text(entity)
+            if entity_key not in allowed_entities:
+                continue
+            for query in _iter_query_texts(value):
+                _append_query_spec(
+                    rows,
+                    by_key,
+                    text=query,
+                    source="keyword",
+                    entity=entity_key,
+                )
+
+    _append_query_spec(
+        rows,
+        by_key,
+        text=state.get("ehr_text"),
+        source="ehr",
+    )
+    return rows
+
+
+def build_rag_query_specs(state: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """构造 V4 FAISS 查询：全部 semantic_query 去重后保留，不设条数上限。"""
+    allowed = _allowed_icd_entity_keys(state)
+    rows: List[Dict[str, Any]] = []
+    by_key: Dict[str, Dict[str, Any]] = {}
+    semantic_queries = state.get("knowledge_card_semantic_queries") or {}
+    if not isinstance(semantic_queries, Mapping):
+        return rows
+    for entity, value in semantic_queries.items():
+        entity_key = _query_text(entity)
+        if entity_key not in allowed:
+            continue
+        _append_query_spec(
+            rows,
+            by_key,
+            text=value,
+            source="semantic",
+            entity=entity_key,
+        )
+    return rows
+
+
 async def _run_sync_in_thread(function, *args):
     if hasattr(asyncio, "to_thread"):
         return await asyncio.to_thread(function, *args)
@@ -165,45 +296,21 @@ def build_weighted_queries(
     state: Mapping[str, Any],
     max_queries: int = 18,
 ) -> List[Tuple[str, float]]:
-    if int(max_queries) <= 0:
-        return []
-    settings = get_settings()
-    selected = _prepare_csv_entities(
-        [dict(item) for item in list(state.get("normalized") or []) if isinstance(item, Mapping)],
-        max_queries,
-    )
-    weighted = build_entity_queries(
-        selected,
-        dis_weight=float(getattr(settings, "icd_bm25_dis_weight", 1.2)),
-        sym_weight=float(getattr(settings, "icd_bm25_sym_weight", 1.0)),
-        raw_weight=float(getattr(settings, "icd_bm25_raw_weight", 0.0)),
-    )
-    weighted.extend(build_card_bm25_queries(state))
-    return _dedupe_weighted_queries(weighted, max_queries=max_queries)
+    # 兼容旧 trace/测试接口；V4 明确忽略历史 max_queries 上限。
+    _ = max_queries
+    return [(str(row["text"]), 1.0) for row in build_csv_query_specs(state)]
 
 
 def build_rag_queries_from_knowledge_cards(
     state: Mapping[str, Any],
-    max_queries: int,
+    max_queries: int | None = None,
 ) -> List[Tuple[str, float]]:
     """
     RAG queries come only from structured knowledge-card semantic_query values.
     keyword_queries / modifier_queries go to BM25; markdown and avoid_terms are not retrieval queries.
     """
-    allowed = _allowed_icd_entity_keys(state)
-    if not allowed:
-        return []
-    semantic_queries = state.get("knowledge_card_semantic_queries") or {}
-    semantic_weight = float(getattr(get_settings(), "icd_card_semantic_weight", 0.5))
-    semantic_out: List[Tuple[str, float]] = []
-    if isinstance(semantic_queries, Mapping):
-        for entity, query in semantic_queries.items():
-            if str(entity or "").strip() not in allowed:
-                continue
-            q = " ".join(str(query or "").split()).strip()
-            if len(q) >= 4:
-                semantic_out.append((q[:1000], semantic_weight))
-    return _dedupe_weighted_queries(semantic_out, max_queries=max_queries)
+    _ = max_queries
+    return [(str(row["text"]), 1.0) for row in build_rag_query_specs(state)]
 
 def merge_icd_candidate_sources(
     csv_hits: List[Dict[str, Any]],
@@ -279,7 +386,9 @@ def merge_icd_candidate_sources(
 
     ingest(csv_hits, "csv", csv_w)
     ingest(rag_hits, "rag", rag_w)
-    if not fused or max_total <= 0:
+    # V4 不设置融合后全局候选池；max_total 仅保留旧调用兼容。
+    _ = max_total
+    if not fused:
         return []
 
     ranked = sorted(
@@ -290,7 +399,7 @@ def merge_icd_candidate_sources(
     theoretical_max = (csv_w + rag_w) / float(k + 1)
 
     output: List[Dict[str, Any]] = []
-    for code, meta in ranked[:max_total]:
+    for code, meta in ranked:
         row = dict(meta["primary"])
         row["code"] = code
         row["retrieval_source"] = "+".join(meta["sources"])
@@ -307,6 +416,59 @@ def merge_icd_candidate_sources(
             row[f"{tag}_rrf_contribution"] = meta[f"{tag}_rrf_contribution"]
         output.append(row)
     return output
+
+
+def _allocate_group_quotas(
+    groups: List[List[Dict[str, Any]]],
+    *,
+    target_total: int,
+) -> List[int]:
+    if not groups:
+        return []
+    target = max(len(groups), min(int(target_total), sum(len(group) for group in groups)))
+    quotas = [1 for _ in groups]
+    remaining = target - len(groups)
+    cursor = 0
+    stalled = 0
+    while remaining > 0:
+        index = cursor % len(groups)
+        cursor += 1
+        if quotas[index] < len(groups[index]):
+            quotas[index] += 1
+            remaining -= 1
+            stalled = 0
+        else:
+            stalled += 1
+        if stalled >= len(groups):
+            break
+    return quotas
+
+
+def plan_coarse_rank_round(
+    candidates: List[Dict[str, Any]],
+    *,
+    threshold: int = 15,
+    target_total: int = 12,
+    min_output: int = 10,
+    max_output: int = 15,
+    max_group_size: int = 10,
+) -> tuple[List[List[Dict[str, Any]]], List[int]] | None:
+    """为分层粗排的一轮生成平衡分组和逐组配额。"""
+    n = len(candidates)
+    if n <= max(0, int(threshold)):
+        return None
+    group_size = max(2, int(max_group_size))
+    num_groups = max(2, (n + group_size - 1) // group_size)
+    ordered = sorted(candidates, key=lambda row: -float(row.get("score", 0.0)))
+    groups = [group for group in _round_robin_groups(ordered, num_groups) if group]
+
+    if len(groups) > int(max_output):
+        quotas = [1 for _ in groups]
+    else:
+        target = max(int(min_output), int(target_total), len(groups))
+        target = min(int(max_output), target, n)
+        quotas = _allocate_group_quotas(groups, target_total=target)
+    return groups, quotas
 
 
 # ===== 分组粗排 =====
@@ -528,26 +690,27 @@ def _apply_avoid_term_marks(
 
 
 def _search_csv_candidates(
-    weighted_queries: List[Tuple[str, float]],
+    weighted_queries: List[Any],
     ehr: str,
     settings: Any,
     recall_cap: int,
 ) -> List[Dict[str, Any]]:
-    # ``ehr`` 保留在固定内部签名中，CSV 路不再使用全文作为兜底查询。
-    _ = ehr
+    # ``ehr`` 和 ``recall_cap`` 保留在固定内部签名中；V4 查询对象已包含
+    # 完整 EHR，且不再使用全局召回池。
+    _ = ehr, recall_cap
     if not weighted_queries:
         return []
     # 通过兼容包装器承接结构化实体；旧测试/离线调用仍可 patch 同一入口。
     rows = icd_catalog.search_icd_weighted(
         weighted_queries,
-        max_total=recall_cap,
-        per_query_cap=int(getattr(settings, "icd_bm25_per_variant_top_k", 50)),
+        max_total=0,
+        per_query_cap=int(getattr(settings, "icd_bm25_query_top_k_v4", 12)),
         query_limit=len(weighted_queries),
         min_bm25_score=float(getattr(settings, "icd_bm25_min_score", 0.0)),
-        min_relative_score=float(getattr(settings, "icd_bm25_min_relative_score", 0.0)),
-        raw_weight=float(getattr(settings, "icd_bm25_raw_weight", 0.0)),
-        dis_weight=float(getattr(settings, "icd_bm25_dis_weight", 1.2)),
-        sym_weight=float(getattr(settings, "icd_bm25_sym_weight", 1.0)),
+        min_relative_score=float(getattr(settings, "icd_bm25_relative_threshold_v4", 0.5)),
+        raw_weight=0.0,
+        dis_weight=1.0,
+        sym_weight=1.0,
         entity_rrf_k=int(getattr(settings, "icd_bm25_entity_rrf_k", 60)),
         k1=float(getattr(settings, "icd_bm25_k1", 1.5)),
         b=float(getattr(settings, "icd_bm25_b", 0.5)),
@@ -568,31 +731,24 @@ async def retrieve_candidates(
 
     s = get_settings()
     ehr = str(state.get("ehr_text") or "")
-    cap = icd_catalog.cap_candidate_total(max_total)
+    target_total = max(1, int(max_total))
     mode = str(getattr(s, "icd_retrieval_mode_effective", "csv") or "csv").lower()
     rag_policy = str(getattr(s, "icd_rag_unavailable_policy", "fallback_csv") or "fallback_csv").lower()
-    recall_cap = max(
-        cap,
-        int(getattr(s, "icd_recall_pool_size", max(cap * 3, 36))),
-    )
     merge_floor = float(getattr(s, "icd_merge_min_score_effective", 0.12))
 
-    wq = build_weighted_queries(
-        state,
-        max_queries=int(getattr(s, "icd_csv_query_limit", 18)),
-    )
+    csv_query_specs = build_csv_query_specs(state)
     recorder = get_recorder()
     retrieval_started = time.perf_counter()
-    recorder.record("retrieval.queries", {"mode": mode, "csv_queries": list(wq)})
+    recorder.record("retrieval.queries", {"mode": mode, "csv_queries": list(csv_query_specs)})
 
     csv_out: list[dict[str, Any]] = []
     if mode in {"csv", "dual"}:
         csv_out = await _run_sync_in_thread(
             _search_csv_candidates,
-            wq,
+            csv_query_specs,
             ehr,
             s,
-            recall_cap,
+            0,
         )
         recorder.record("retrieval.csv", {"candidates": list(csv_out)})
 
@@ -609,10 +765,8 @@ async def retrieve_candidates(
             else:
                 _handle_rag_unavailable(rag_policy, message)
         else:
-            rag_wq = build_rag_queries_from_knowledge_cards(
-                state,
-                int(getattr(s, "icd_rag_max_weighted_queries", 22)),
-            )
+            rag_specs = build_rag_query_specs(state)
+            rag_wq = [(str(row["text"]), 1.0) for row in rag_specs]
             if not rag_engine.index_ready():
                 message = "RAG 检索不可用：索引未就绪"
                 if mode == "rag" and rag_policy != "fallback_csv":
@@ -633,7 +787,7 @@ async def retrieve_candidates(
                 try:
                     rag_out = rag_engine.search_weighted_queries(
                         rag_wq,
-                        top_k=int(getattr(s, "icd_rag_top_k", 12)),
+                        top_k=int(getattr(s, "icd_rag_query_top_k_v4", 5)),
                         min_similarity=float(getattr(s, "icd_rag_min_similarity", 0.30)),
                     )
                     for r in rag_out:
@@ -655,10 +809,10 @@ async def retrieve_candidates(
     if mode == "rag" and not rag_out and rag_policy == "fallback_csv":
         csv_out = await _run_sync_in_thread(
             _search_csv_candidates,
-            wq,
+            csv_query_specs,
             ehr,
             s,
-            recall_cap,
+            0,
         )
         recorder.record("retrieval.csv", {"candidates": list(csv_out), "fallback_from": "rag"})
         merged = list(csv_out)
@@ -670,14 +824,12 @@ async def retrieve_candidates(
         merged = merge_icd_candidate_sources(
             csv_out,
             rag_out,
-            max_total=recall_cap,
+            max_total=0,
             merge_min_score=merge_floor,
-            csv_weight=float(getattr(s, "icd_dual_bm25_weight", 1.0)),
-            rag_weight=float(getattr(s, "icd_dual_rag_weight", 1.0)),
+            csv_weight=float(getattr(s, "icd_dual_bm25_weight_v4", 1.0)),
+            rag_weight=float(getattr(s, "icd_dual_rag_weight_v4", 1.0)),
             rrf_k=int(getattr(s, "icd_dual_rrf_k", 60)),
         )
-
-    merged = _apply_avoid_term_marks(merged, state, s)
 
     if not merged:
         recorder.record(
@@ -688,10 +840,10 @@ async def retrieve_candidates(
         return []
 
     coarse_enabled = bool(getattr(s, "coarse_rank_enabled", True))
-    coarse_threshold = int(getattr(s, "coarse_rank_threshold", COARSE_RANK_THRESHOLD))
+    coarse_threshold = int(getattr(s, "coarse_rank_threshold_v4", 15))
     if not coarse_enabled or len(merged) <= coarse_threshold:
         merged.sort(key=lambda x: -float(x.get("score", 0.0)))
-        output = merged[:cap]
+        output = merged
         recorder.record(
             "retrieval.output",
             {"candidates": list(output), "coarse_ranked": False, "duration_ms": round((time.perf_counter() - retrieval_started) * 1000, 3)},
@@ -703,13 +855,13 @@ async def retrieve_candidates(
     except ImportError:
         logger.warning("无法导入pipeline_llm，跳过粗排")
         merged.sort(key=lambda x: -float(x.get("score", 0.0)))
-        return merged[:cap]
+        return merged
 
     temp = float(getattr(s, "coarse_rank_llm_temperature", 0.15))
     ranked = await _pll.coarse_rank_batch(ehr, merged, temperature=temp)
     if not ranked:
         merged.sort(key=lambda x: -float(x.get("score", 0.0)))
-        output = merged[:cap]
+        output = merged[:target_total]
         recorder.record(
             "retrieval.output",
             {
@@ -721,7 +873,7 @@ async def retrieve_candidates(
         )
         return output
 
-    output = ranked[:cap]
+    output = ranked
     recorder.record(
         "retrieval.output",
         {"candidates": list(output), "coarse_ranked": True, "duration_ms": round((time.perf_counter() - retrieval_started) * 1000, 3)},

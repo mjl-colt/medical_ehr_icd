@@ -159,10 +159,7 @@ def search_weighted_queries(
     top_k: int,
     min_similarity: float,
 ) -> List[Dict[str, Any]]:
-    """
-    多条加权查询：对每条取 Top-K，按 (code) 聚合最大加权相似度，过滤阈值后排序。
-    输出字段与 icd_catalog 检索结果对齐，便于下游合并。
-    """
+    """批量向量化全部查询；每查询 Top-K；同 code 保留最高余弦相似度。"""
     import faiss  # noqa: PLC0415
 
     if not weighted_queries:
@@ -170,22 +167,33 @@ def search_weighted_queries(
     ensure_loaded()
     assert _index is not None and _meta
 
-    code_best: Dict[str, Dict[str, Any]] = {}
-
+    deduped: list[tuple[str, float]] = []
+    seen_queries: set[str] = set()
     for q_raw, weight in weighted_queries:
         q = (q_raw or "").strip()
         if len(q) < 2 or weight <= 0:
             continue
-        qv = embed_texts([q])
-        faiss.normalize_L2(qv)
-        sims, idxs = _index.search(qv, min(top_k, len(_meta)))
-        for sim, idx in zip(sims[0].tolist(), idxs[0].tolist()):
+        key = q.casefold()
+        if key in seen_queries:
+            continue
+        seen_queries.add(key)
+        deduped.append((q, float(weight)))
+    if not deduped:
+        return []
+
+    queries = [item[0] for item in deduped]
+    qv = embed_texts(queries)
+    faiss.normalize_L2(qv)
+    sims, idxs = _index.search(qv, max(1, int(top_k)))
+    code_best: Dict[str, Dict[str, Any]] = {}
+
+    for query_index, (q, weight) in enumerate(deduped):
+        for sim, idx in zip(sims[query_index].tolist(), idxs[query_index].tolist()):
             if idx < 0 or idx >= len(_meta):
                 continue
             sim_f = float(sim)
             if sim_f < min_similarity:
                 continue
-            weighted = sim_f * float(weight)
             row = _meta[idx]
             code = str(row.get("code") or "").strip()
             if not code:
@@ -197,22 +205,34 @@ def search_weighted_queries(
                 "entity": q[:200],
                 "code": code,
                 "name": name,
-                "score": round(min(0.99, weighted), 4),
+                "score": round(max(-1.0, min(1.0, sim_f)), 6),
                 "match_query": q[:500],
-                "match_weight": round(float(weight), 4),
-                "match_reason": f"向量检索(余弦相似度≈{sim_f:.3f}，查询权重×{weight:.2f})"[:320],
+                "match_weight": 1.0,
+                "match_reason": f"向量检索(余弦相似度≈{sim_f:.3f})"[:320],
                 "hit_paths": 1,
-                "rag_similarity": round(sim_f, 4),
+                "rag_similarity": round(sim_f, 6),
                 "rag_description": desc[:500],
+                "all_match_queries": [q],
+                "_similarity": sim_f,
             }
-            if prev is None or weighted > float(prev.get("_w", 0)):
-                payload["_w"] = weighted
+            if prev is None:
                 code_best[code] = payload
+                continue
+            all_queries = list(prev.get("all_match_queries") or [])
+            if q not in all_queries:
+                all_queries.append(q)
+            if sim_f > float(prev.get("_similarity", -1.0)):
+                payload["all_match_queries"] = all_queries
+                payload["hit_paths"] = int(prev.get("hit_paths", 1)) + 1
+                code_best[code] = payload
+            else:
+                prev["all_match_queries"] = all_queries
+                prev["hit_paths"] = int(prev.get("hit_paths", 1)) + 1
 
     out = list(code_best.values())
-    out.sort(key=lambda x: -float(x.get("_w", 0)))
+    out.sort(key=lambda x: (-float(x.get("_similarity", -1.0)), str(x.get("code") or "")))
     for x in out:
-        x.pop("_w", None)
+        x.pop("_similarity", None)
     return out
 
 

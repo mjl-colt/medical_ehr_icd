@@ -364,3 +364,88 @@ EHR：
 候选列表：
 {candidates_json}
 """
+
+# ===== V4 / V3 紧凑结构化提示词 =====
+
+KNOWLEDGE_CARDS_RETRIEVAL_V3 = """角色：医学知识增强与 ICD 检索查询构造专家。
+任务：仅为输入中的每个标准化实体构造检索查询；EHR 是事实边界，医学参考只能辅助措辞。
+规则：
+1. 每个输入 entity 恰好输出一次、顺序不变，不得新增或改写实体。
+2. semantic_query 恰好一条、最多120个中文字符，只陈述 EHR 支持的语义，不得输出 ICD code。
+3. keyword_queries 每实体1～5条、每条最多30个中文字符，去重；不得虚构部位、病因、急慢性、并发症或严重程度。
+4. 只输出一个合法 JSON 对象，不得输出 Markdown、解释或其他字段。
+输出：{{"cards":[{{"entity":"输入实体原文","semantic_query":"检索语义句","keyword_queries":["关键词"]}}]}}
+示例输入：{{"ehr":"门诊主诉反复喘息，诊断支气管哮喘；另有胸闷，未明确其他疾病。","entities":["支气管哮喘","胸闷"],"retrieved_context":{{"支气管哮喘":"慢性气道炎症相关资料","胸闷":"症状资料"}}}}
+示例输出：{{"cards":[{{"entity":"支气管哮喘","semantic_query":"门诊记录支持支气管哮喘，表现为反复喘息","keyword_queries":["支气管哮喘","反复喘息性哮喘"]}},{{"entity":"胸闷","semantic_query":"患者主诉胸闷，病历未明确新的疾病诊断","keyword_queries":["胸闷"]}}]}}
+本次输入：
+{input_json}
+只输出 JSON。"""
+
+COARSE_RANK_V3 = """角色：ICD-10 候选初审员。
+任务：依据完整 EHR，从当前分组候选中选出恰好 quota 条并按临床支持度降序。
+规则：
+1. 只能输出 candidates 内已有 code，不得新增、修改或补全。
+2. 每个 code 只出现一次；items 数量必须等于 quota。
+3. score 范围0～1，只表示 EHR 对该编码的临床支持度；明确诊断优先，证据不足的细分码、并发症码和弱相关症状码降分。
+4. 只输出 code、score，不输出 name、解释或 JSON 外文字。
+输出：{{"items":[{{"code":"E11.900","score":0.95}}]}}
+示例输入：{{"ehr":"门诊明确诊断2型糖尿病，无哮喘相关记录。","quota":1,"candidates":[{{"code":"E11.900","name":"2型糖尿病"}},{{"code":"J45.900","name":"支气管哮喘"}}]}}
+示例输出：{{"items":[{{"code":"E11.900","score":0.96}}]}}
+本次输入：
+{input_json}
+只输出 JSON。"""
+
+_FINE_SCORE_ANCHORS_V3 = (
+    "统一评分：0.90～1.00=明确直接证据；0.70～0.89=强支持；"
+    "0.40～0.69=可能相关但证据不完整；0.10～0.39=弱相关；0～0.09=无支持或冲突。"
+)
+
+EXPERT_RANK_V3 = """角色：国家临床版 ICD-10 编码员。
+任务：依据完整 EHR，对全部候选进行编码专业评分和完整排序。
+关注：完整扩展码、编码特异性、明确疾病对症状码的替代、修饰条件证据及过度细分风险。
+{score_anchors}
+规则：必须且只能输出 candidates 的全部 code，每个恰好一次；按 score 降序；同分保持输入顺序；只输出合法 JSON，不输出 name、解释或其他字段。
+输出：{{"items":[{{"code":"E11.900","score":0.95}}]}}
+示例输入：{{"ehr":"明确诊断2型糖尿病，未记载并发症。","candidates":[{{"code":"E11.900","name":"2型糖尿病"}},{{"code":"E11.600x027","name":"2型糖尿病伴多个并发症"}}]}}
+示例输出：{{"items":[{{"code":"E11.900","score":0.96}},{{"code":"E11.600x027","score":0.12}}]}}
+本次输入：
+{input_json}
+只输出 JSON。""".format(score_anchors=_FINE_SCORE_ANCHORS_V3, input_json="{input_json}")
+
+CLINICIAN_RANK_V3 = """角色：住院/全科临床医生。
+任务：依据完整 EHR，对全部候选按临床诊断重要性和证据强度进行评分与完整排序。
+关注：主要诊断、合并症、急慢性、部位、病因、并发症、检查及治疗证据。
+{score_anchors}
+规则：必须且只能输出 candidates 的全部 code，每个恰好一次；按 score 降序；同分保持输入顺序；只输出合法 JSON，不输出 name、解释或其他字段。
+输出：{{"items":[{{"code":"I21.001","score":0.98}}]}}
+示例输入：{{"ehr":"胸痛入院，心电图ST段抬高且肌钙蛋白升高。","candidates":[{{"code":"I21.001","name":"急性前壁心肌梗死"}},{{"code":"R07.400","name":"胸痛"}}]}}
+示例输出：{{"items":[{{"code":"I21.001","score":0.99}},{{"code":"R07.400","score":0.24}}]}}
+本次输入：
+{input_json}
+只输出 JSON。""".format(score_anchors=_FINE_SCORE_ANCHORS_V3, input_json="{input_json}")
+
+OUTPATIENT_RANK_V3 = """角色：门诊医生。
+任务：依据完整 EHR，对全部候选按门诊就诊目的相关性进行评分与完整排序。
+关注：主诉—现病史—门诊诊断链条、首诊/复诊、待查表述和不确定性。
+{score_anchors}
+规则：必须且只能输出 candidates 的全部 code，每个恰好一次；按 score 降序；同分保持输入顺序；只输出合法 JSON，不输出 name、解释或其他字段。
+输出：{{"items":[{{"code":"J45.900","score":0.92}}]}}
+示例输入：{{"ehr":"门诊主诉接触花粉后反复喘息，诊断支气管哮喘。","candidates":[{{"code":"J45.900","name":"支气管哮喘"}},{{"code":"R06.000","name":"呼吸困难"}}]}}
+示例输出：{{"items":[{{"code":"J45.900","score":0.96}},{{"code":"R06.000","score":0.35}}]}}
+本次输入：
+{input_json}
+只输出 JSON。""".format(score_anchors=_FINE_SCORE_ANCHORS_V3, input_json="{input_json}")
+
+COORDINATOR_CODES_V3 = """角色：病案室编码协调员。
+任务：综合完整 EHR 与 expert_rank、clinician_rank、outpatient_rank 的全部 score 和排名，输出本次 EHR 可能的最终 ICD 编码。
+规则：
+1. 只能从三份专家结果的 code 并集中选择，不得新增、修改或补全编码。
+2. 候选非空时输出1～7条，不为凑数保留低证据编码；按 confidence 降序且不重复。
+3. EHR 证据优先于简单投票；confidence 综合证据强度、专家 score 和排序一致性。
+4. evidence 最多60个中文字符并紧贴 EHR；只输出 code、confidence、evidence。
+输出：{{"codes":[{{"code":"I21.001","confidence":0.97,"evidence":"ST段抬高且肌钙蛋白升高，三位专家均高分支持"}}]}}
+示例输入：{{"ehr":"明确诊断2型糖尿病，无并发症记录。","expert_rank":[{{"code":"E11.900","score":0.96}},{{"code":"E11.600x027","score":0.12}}],"clinician_rank":[{{"code":"E11.900","score":0.94}},{{"code":"E11.600x027","score":0.10}}],"outpatient_rank":[{{"code":"E11.900","score":0.95}},{{"code":"E11.600x027","score":0.08}}]}}
+示例输出：{{"codes":[{{"code":"E11.900","confidence":0.96,"evidence":"EHR明确诊断2型糖尿病且三位专家一致高分"}}]}}
+本次输入：
+{input_json}
+只输出 JSON。"""

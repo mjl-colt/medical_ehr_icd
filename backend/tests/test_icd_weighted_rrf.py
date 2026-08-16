@@ -119,7 +119,7 @@ def test_merge_min_score_does_not_filter_low_raw_bm25_scores():
     assert 0.0 <= float(rows[0]["score"]) <= 1.0
 
 
-def test_rrf_respects_recall_pool_cap_without_losing_candidate_shape():
+def test_rrf_ignores_legacy_recall_pool_cap_and_keeps_full_union():
     csv_hits = [
         _candidate(f"CSV_{index:02d}", f"csv disease {index}", 1000.0 - index)
         for index in range(40)
@@ -127,6 +127,6 @@ def test_rrf_respects_recall_pool_cap_without_losing_candidate_shape():
 
     rows = _merge(csv_hits, [], max_total=36)
 
-    assert len(rows) == 36
-    assert [row["code"] for row in rows] == [f"CSV_{index:02d}" for index in range(36)]
+    assert len(rows) == 40
+    assert [row["code"] for row in rows] == [f"CSV_{index:02d}" for index in range(40)]
     assert all({"code", "name", "score"}.issubset(row) for row in rows)
