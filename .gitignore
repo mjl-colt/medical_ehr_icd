@@ -1,8 +1,20 @@
 # Private environment files and credentials
 .env
-.env.*
+.env.local
+.env.*.local
+.env.development
+.env.production
 !.env.example
-!frontend/.env.development
+
+# Sensitive configuration files
+backend/.env
+backend/.env.local
+backend/.env.*.local
+config/secrets.json
+config/credentials.json
+
+# Local NER dependency install (modelscope deps for ner conda env)
+ner_rr/_deps/
 
 # Local model weights (share separately)
 models/
@@ -24,7 +36,6 @@ venv/
 
 # Frontend dependencies and build output
 node_modules/
-frontend/dist/
 
 # Local databases, logs, and temporary files
 *.db
@@ -40,8 +51,6 @@ backend/logs/
 CLAUDE.md
 .codegraph/
 
-# Local docs and mock data
-docs/
 
 # Editor and OS files
 .vscode/
@@ -49,5 +58,7 @@ docs/
 .DS_Store
 Thumbs.db
 
-.agents/
-AGENTS.md
+.agent/
+/logs/
+/data/
+ner_rr/_deps/
