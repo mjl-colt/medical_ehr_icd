@@ -1,23 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""跑全流程 ICD 流水线，导出 trace 明细 + 汇总指标到单个 xlsx（两个 sheet）。
+"""跑真实全流程 ICD 流水线，导出 trace 明细 + 汇总指标到单个 xlsx（两个 sheet）。
 
-一条样本 = 一行明细，覆盖：NER -> 标准化 -> KCR -> 检索 -> 专家/临床/门诊排序 -> 协调员最终码。
+以团队训练脚本为底（run_icd_pipeline + term_hit/norm 匹配口径），叠加：
+- trace_id（读 logs/pipeline_trace_*.jsonl 里真实写出的 id）
+- xlsx 两个 sheet（明细 + 汇总），带样式
+- 明细列：NER/KCR/候选/专家/临床/门诊排序/最终输出/缺失/多余/各阶段耗时/分析结论
 
-复用项目现成组件，不重发明算法：
-- 流水线节点：app.agents.nodes 的 ner_step / standardize_step / kcr_step / retrieve_step /
-  expert_step / clinician_step / outpatient_step / coordinator_step
-- trace_id 格式：app.services.pipeline_trace.next_trace_id
-- 名称级匹配口径：对齐 scripts/evaluate_icd_recall_until_retrieval.py 的
-  candidate_matches_gold / norm_text / name_to_codes（名称等值 / 子串包含 / code 反查）
-- 召回与全部找全口径：对齐 app.services.ablation_metrics 的 macro_recall / exact_set_match
-
-用法：
-    python scripts/build_trace_report.py
-    python scripts/build_trace_report.py --input scripts/2号数据来源150条.json --output scripts/trace_report.xlsx
-    python scripts/build_trace_report.py --limit 3        # 先跑 3 条试运行
-
-前置条件：backend/.env 已配置 OPENAI_API_KEY 与检索相关配置（与正常流水线一致）。
+匹配口径与团队脚本完全一致（norm + term_hit 双向子串），保证结果可比。
 """
 from __future__ import annotations
 
@@ -25,37 +15,39 @@ import argparse
 import asyncio
 import json
 import os
-import re
 import sys
 import time
-import unicodedata
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND = ROOT / "backend"
-DEFAULT_INPUT = ROOT / "scripts" / "2号数据来源150条.json"   # 替换输入的数据集
-DEFAULT_OUTPUT = ROOT / "scripts" / "trace_report.xlsx"     # 替换输出的文件名或文件地址
+DEFAULT_INPUT = ROOT / "scripts" / "2号数据来源150条.json"
+DEFAULT_OUTPUT = ROOT / "outputs" / "trace_report.xlsx"
 
 if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
-# 让 pydantic-settings 读 backend/.env（与 evaluate_icd_recall_until_retrieval.py 一致）
-os.chdir(BACKEND)
+os.chdir(BACKEND)  # 让 pydantic-settings 读 backend/.env（与团队脚本一致）
 
 from openpyxl import Workbook  # noqa: E402
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side  # noqa: E402
 from openpyxl.utils import get_column_letter  # noqa: E402
 
-from app.agents import nodes  # noqa: E402
+from app.agents.runner import run_icd_pipeline  # noqa: E402
 from app.core.config import get_settings  # noqa: E402
-from app.services import icd_catalog  # noqa: E402
-from app.services.pipeline_trace import next_trace_id  # noqa: E402
+
+# logs 目录（run_icd_pipeline 内部 PipelineTrace 写出真实 trace 的位置）
+try:
+    from app.services import pipeline_trace as _pt  # noqa: E402
+    TRACE_DIR: Path = getattr(_pt, "_TRACE_DIR", BACKEND / "logs")
+except Exception:  # noqa: BLE001
+    TRACE_DIR = BACKEND / "logs"
 
 
 # ------------------------------------------------------------------ 列定义
 COLUMNS = [
     "序号", "trace_id", "病历原文(EHR)", "标准答案", "标准答案数",
-    "NER阶段(实体)", "标准化阶段", "实体召回率", "KCR知识卡",
+    "NER阶段(实体)", "实体召回率", "KCR知识卡",
     "候选召回", "候选召回率", "候选数",
     "专家排序", "临床排序", "门诊排序",
     "最终输出", "最终码数", "最终召回率", "最终精确率",
@@ -64,7 +56,7 @@ COLUMNS = [
     "分析结论",
 ]
 LONG_COLS = {
-    "病历原文(EHR)", "标准答案", "NER阶段(实体)", "标准化阶段", "KCR知识卡",
+    "病历原文(EHR)", "标准答案", "NER阶段(实体)", "KCR知识卡",
     "候选召回", "专家排序", "临床排序", "门诊排序", "最终输出",
     "缺失标准答案", "多余码", "分析结论",
 }
@@ -79,84 +71,36 @@ def col_width(h: str) -> float:
         return 12
     if h in {"序号", "候选数", "最终码数", "标准答案数"}:
         return 10
-    return 16
+    return 18
 
 
-# ------------------------------------------------- 名称级匹配（对齐现有口径）
-def norm_text(value: Any) -> str:
-    text = unicodedata.normalize("NFKC", str(value or "")).strip().lower()
-    text = text.strip("\"'“”‘’")
-    return re.sub(r"\s+", "", text)
-
-
-def split_gold_terms(value: Any) -> list[str]:
-    text = str(value or "").strip().strip("\"'“”‘’")
-    if not text:
+# ---------------------------- 团队脚本原口径（勿改，保可比）------------------
+def split_terms(s: Any) -> list[str]:
+    s = str(s or "").strip().strip('"')
+    if not s:
         return []
-    terms: list[str] = []
-    seen: set[str] = set()
-    for part in re.split(r"[#;；,，、|]+", text):
-        t = part.strip()
-        if t and t not in seen:
-            seen.add(t)
-            terms.append(t)
-    return terms
+    return list(dict.fromkeys(x.strip().strip('"') for x in s.split("##") if x.strip().strip('"')))
 
 
-def build_name_to_codes() -> dict[str, set[str]]:
-    mapping: dict[str, set[str]] = {}
-    for row in icd_catalog.active_rows():
-        name_key = norm_text(row.get("name"))
-        code = str(row.get("code") or "").strip()
-        if name_key and code:
-            mapping.setdefault(name_key, set()).add(code)
-    return mapping
+def norm(s: Any) -> str:
+    return str(s or "").replace(" ", "").replace("，", ",").strip().lower()
 
 
-def matches_gold(item: dict[str, Any], gold: str, name_to_codes: dict[str, set[str]]) -> bool:
-    """对齐 candidate_matches_gold：code 反查 / 名称等值 / 子串包含。"""
-    gold_key = norm_text(gold)
-    if not gold_key:
-        return False
-    code = str(item.get("code") or "").strip()
-    if code and code in name_to_codes.get(gold_key, set()):
-        return True
-    name_key = norm_text(item.get("name") or item.get("normalized") or item.get("raw") or "")
-    if not name_key:
-        return False
-    if name_key == gold_key:
-        return True
-    return gold_key in name_key or name_key in gold_key
-
-
-def recall_of(items: list[dict[str, Any]], gold_terms: list[str],
-              name_to_codes: dict[str, set[str]]) -> tuple[float, list[str], list[str]]:
-    """返回 (recall, 命中的gold, 未命中的gold)。"""
-    if not gold_terms:
-        return 0.0, [], []
-    matched, missed = [], []
-    for gold in gold_terms:
-        if any(matches_gold(it, gold, name_to_codes) for it in items):
-            matched.append(gold)
-        else:
-            missed.append(gold)
-    return len(matched) / len(gold_terms), matched, missed
-
-
-def extra_codes(final_codes: list[dict[str, Any]], gold_terms: list[str],
-                name_to_codes: dict[str, set[str]]) -> list[str]:
-    extras: list[str] = []
-    for fc in final_codes:
-        if not any(matches_gold(fc, gold, name_to_codes) for gold in gold_terms):
-            extras.append(f"{fc.get('code') or ''} {fc.get('name') or ''}".strip())
-    return extras
+def term_hit(gold: list[str], names: list[Any]) -> list[str]:
+    names_n = [norm(x) for x in names if x]
+    hit: list[str] = []
+    for g in gold:
+        gn = norm(g)
+        if any(gn == n or gn in n or n in gn for n in names_n):
+            hit.append(g)
+    return hit
 
 
 # ----------------------------------------------------------- 渲染辅助
 def fmt_entities(items: list[dict[str, Any]], max_n: int = 8) -> str:
     out = []
     for it in (items or [])[:max_n]:
-        name = it.get("normalized") or it.get("raw") or ""
+        name = it.get("raw") or it.get("normalized") or ""
         t = it.get("type")
         out.append(f"{name}({t})" if t else str(name))
     if len(items or []) > max_n:
@@ -195,180 +139,226 @@ def fmt_final(items: list[dict[str, Any]]) -> str:
 
 
 def fmt_cards(cards: Any, max_n: int = 6) -> str:
-    if isinstance(cards, dict):
-        keys = list(cards.keys())[:max_n]
-        tail = f" …+{len(cards) - max_n}" if len(cards) > max_n else ""
-        return "; ".join(keys) + tail
-    return str(cards or "")
+    if not isinstance(cards, dict) or not cards:
+        return ""
+    keys = list(cards.keys())[:max_n]
+    tail = f" …+{len(cards) - max_n}" if len(cards) > max_n else ""
+    return "; ".join(keys) + tail
 
 
-def analyze(e_recall: float, c_recall: float, f_recall: float,
-            e_missed: list[str], c_missed: list[str], f_missed: list[str]) -> str:
-    if f_recall >= 1.0:
+def analyze(r: dict[str, Any]) -> str:
+    if r["final_recall"] >= 1.0:
         return "全部命中"
+    gold = r["gold"]
+    fs, cs, es = set(r["final_hit"]), set(r["candidate_hit"]), set(r["entity_hit"])
     parts: list[str] = []
-    if e_missed:
-        parts.append(f"NER未覆盖({'、'.join(e_missed)})")
-    if c_missed:
-        parts.append(f"检索未召回({'、'.join(c_missed)})")
-    c_set = set(c_missed)
-    rank_lost = [g for g in f_missed if g not in c_set]
-    if rank_lost:
-        parts.append(f"排序丢弃({'、'.join(rank_lost)})")
+    em = [g for g in gold if g not in es]
+    if em:
+        parts.append(f"NER未覆盖({'、'.join(em)})")
+    cm = [g for g in gold if g not in cs]
+    if cm:
+        parts.append(f"检索未召回({'、'.join(cm)})")
+    rl = [g for g in gold if g in cs and g not in fs]
+    if rl:
+        parts.append(f"排序丢弃({'、'.join(rl)})")
     return "；".join(parts) if parts else "最终缺失"
 
 
+# ------------------------------------------------- 读真实 trace_id（logs）
+def read_last_trace_id() -> str:
+    try:
+        files = list(TRACE_DIR.glob("pipeline_trace_*.jsonl"))
+        if not files:
+            return ""
+        latest = max(files, key=lambda p: p.stat().st_mtime)
+        last = ""
+        with latest.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    last = line
+        if last:
+            return str(json.loads(last).get("trace_id") or "")
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
+
+
 # ----------------------------------------------------------- 跑单条样本
-async def run_one(text: str) -> tuple[dict[str, Any], dict[str, float]]:
-    state: dict[str, Any] = {"ehr_text": text}
-    timings: dict[str, float] = {}
+async def run_one(i: int, row: dict[str, Any], timeout: int = 900) -> dict[str, Any]:
+    ehr = str(row.get("text") or "").strip()
+    gold = split_terms(row.get("normalized_result"))
 
-    def ms(t0: float) -> float:
-        return round((time.perf_counter() - t0) * 1000.0, 2)
+    result: dict[str, Any] = {
+        "index": i,
+        "gold": gold,
+        "trace_id": "",
+        "entities": [],
+        "cards": {},
+        "candidates": [],
+        "rankings": {},
+        "final_codes": [],
+        "errors": [],
+        "step_start": {},
+        "step_dur": {},
+        "elapsed_sec": 0.0,
+    }
 
-    t0 = time.perf_counter()
-    state.update(await nodes.ner_step(state))
-    timings["ner_ms"] = ms(t0)
+    started = time.time()
+    ag = run_icd_pipeline(ehr)
+    try:
+        while True:
+            try:
+                ev = await asyncio.wait_for(ag.__anext__(), timeout=timeout)
+            except StopAsyncIteration:
+                break
 
-    t0 = time.perf_counter()
-    state.update(await nodes.standardize_step(state))
-    timings["standardize_ms"] = ms(t0)
+            kind = ev.get("event")
+            try:
+                payload = json.loads(ev.get("data") or "{}")
+            except Exception:  # noqa: BLE001
+                payload = {}
 
-    t0 = time.perf_counter()
-    state.update(await nodes.kcr_step(state))
-    timings["kcr_ms"] = ms(t0)
+            if kind == "step":
+                node = payload.get("node")
+                status = payload.get("status")
+                if status == "running":
+                    result["step_start"][node] = time.time()
+                elif status == "done" and node in result["step_start"]:
+                    result["step_dur"][node] = round(time.time() - result["step_start"][node], 3)
+            elif kind == "entities":
+                result["entities"] = payload.get("items") or []
+            elif kind == "card":
+                result["cards"][payload.get("entity", "")] = payload.get("markdown", "")
+            elif kind == "candidate":
+                result["candidates"].append(payload)
+            elif kind == "rank":
+                result["rankings"][payload.get("stage", "")] = payload.get("items") or []
+            elif kind == "final":
+                result["final_codes"] = payload.get("codes") or []
+            elif kind == "error":
+                result["errors"].append(str(payload.get("message") or payload))
+            elif kind == "done":
+                break
+    except asyncio.TimeoutError:
+        result["errors"].append(f"timeout {timeout}s")
+    except Exception as e:  # noqa: BLE001
+        result["errors"].append(f"{type(e).__name__}: {e}")
+    finally:
+        await ag.aclose()
 
-    t0 = time.perf_counter()
-    state.update(await nodes.retrieve_step(state))
-    timings["retrieve_ms"] = ms(t0)
+    result["elapsed_sec"] = round(time.time() - started, 1)
+    result["trace_id"] = read_last_trace_id()
 
-    t0 = time.perf_counter()
-    state.update(await nodes.expert_step(state))
-    state.update(await nodes.clinician_step(state))
-    state.update(await nodes.outpatient_step(state))
-    timings["rank_ms"] = ms(t0)
+    # ---- 团队脚本原口径：名称级匹配（勿改）----
+    entity_terms = [x.get("raw") or x.get("normalized") for x in result["entities"]]
+    candidate_names = [x.get("name") for x in result["candidates"]]
+    final_names = [x.get("name") for x in result["final_codes"]]
 
-    t0 = time.perf_counter()
-    state.update(await nodes.coordinator_step(state, fast_mode=False))
-    timings["coordinator_ms"] = ms(t0)
+    result["entity_hit"] = term_hit(gold, entity_terms)
+    result["candidate_hit"] = term_hit(gold, candidate_names)
+    result["final_hit"] = term_hit(gold, final_names)
 
-    return state, timings
+    gs, fs, cs, es = set(gold), set(result["final_hit"]), set(result["candidate_hit"]), set(result["entity_hit"])
+    result["final_recall"] = len(fs) / len(gs) if gs else 0
+    result["candidate_recall"] = len(cs) / len(gs) if gs else 0
+    result["entity_recall"] = len(es) / len(gs) if gs else 0
+    result["full_success"] = gs <= fs if gs else False
+    result["candidate_success"] = gs <= cs if gs else False
+
+    # ---- 追加字段 ----
+    result["final_precision"] = (len(result["final_hit"]) / len(result["final_codes"])) if result["final_codes"] else 0
+    extras = []
+    for fc in result["final_codes"]:
+        fn = fc.get("name")
+        if fn and not term_hit(gold, [fn]):
+            extras.append(f"{fc.get('code') or ''} {fn}".strip())
+    result["extra_codes"] = extras
+    sd = result["step_dur"]
+    result["ner_sec"] = sd.get("ner_node", 0)
+    result["retrieve_sec"] = sd.get("retrieve_node", 0)
+    result["rank_sec"] = round(sum(sd.get(n, 0) for n in ("expert_node", "clinician_node", "outpatient_node", "coordinator_node")), 3)
+    return result
 
 
-def build_row(idx: int, record: dict[str, Any], state: dict[str, Any],
-              timings: dict[str, float], name_to_codes: dict[str, set[str]]) -> dict[str, Any]:
-    text = str(record.get("text") or "")
-    gold_terms = split_gold_terms(record.get("normalized_result") or "")
-    trace_id, _day = next_trace_id()
-
-    entities = state.get("entities") or []
-    standardized = state.get("standardized_entities") or state.get("normalized") or []
-    cards = state.get("knowledge_cards") or {}
-    candidates = state.get("candidates") or []
-    expert_rank = state.get("expert_rank") or []
-    clinician_rank = state.get("clinician_rank") or []
-    outpatient_rank = state.get("outpatient_rank") or []
-    final_codes = state.get("final_codes") or []
-
-    entity_items = [{"name": e.get("normalized") or e.get("raw"), "code": e.get("code")}
-                    for e in (standardized or entities)]
-    e_recall, _em, e_missed = recall_of(entity_items, gold_terms, name_to_codes)
-    c_recall, _cm, c_missed = recall_of(candidates, gold_terms, name_to_codes)
-    f_recall, _fm, f_missed = recall_of(final_codes, gold_terms, name_to_codes)
-    f_precision = (len(_fm) / len(final_codes)) if final_codes else 0.0
-    extras = extra_codes(final_codes, gold_terms, name_to_codes)
-
-    total_ms = sum(timings.values())
-    conclusion = analyze(e_recall, c_recall, f_recall, e_missed, c_missed, f_missed)
-
+def build_row(i: int, record: dict[str, Any], r: dict[str, Any]) -> dict[str, Any]:
+    gold = r["gold"]
+    missing = [g for g in gold if g not in set(r["final_hit"])]
     return {
-        "序号": idx,
-        "trace_id": trace_id,
-        "病历原文(EHR)": text,
+        "序号": i,
+        "trace_id": r.get("trace_id", ""),
+        "病历原文(EHR)": str(record.get("text") or ""),
         "标准答案": record.get("normalized_result") or "",
-        "标准答案数": len(gold_terms),
-        "NER阶段(实体)": fmt_entities(entities),
-        "标准化阶段": fmt_entities(standardized),
-        "实体召回率": round(e_recall, 4),
-        "KCR知识卡": fmt_cards(cards),
-        "候选召回": fmt_candidates(candidates),
-        "候选召回率": round(c_recall, 4),
-        "候选数": len(candidates),
-        "专家排序": fmt_rank(expert_rank),
-        "临床排序": fmt_rank(clinician_rank),
-        "门诊排序": fmt_rank(outpatient_rank),
-        "最终输出": fmt_final(final_codes),
-        "最终码数": len(final_codes),
-        "最终召回率": round(f_recall, 4),
-        "最终精确率": round(f_precision, 4),
-        "缺失标准答案": "、".join(f_missed),
-        "多余码": "、".join(extras),
-        "NER耗时(秒)": round(timings.get("ner_ms", 0) / 1000, 3),
-        "检索耗时(秒)": round(timings.get("retrieve_ms", 0) / 1000, 3),
-        "排序耗时(秒)": round((timings.get("rank_ms", 0) + timings.get("coordinator_ms", 0)) / 1000, 3),
-        "总耗时(秒)": round(total_ms / 1000, 3),
-        "分析结论": conclusion,
+        "标准答案数": len(gold),
+        "NER阶段(实体)": fmt_entities(r["entities"]),
+        "实体召回率": round(r["entity_recall"], 4),
+        "KCR知识卡": fmt_cards(r["cards"]),
+        "候选召回": fmt_candidates(r["candidates"]),
+        "候选召回率": round(r["candidate_recall"], 4),
+        "候选数": len(r["candidates"]),
+        "专家排序": fmt_rank(r["rankings"].get("expert", [])),
+        "临床排序": fmt_rank(r["rankings"].get("clinician", [])),
+        "门诊排序": fmt_rank(r["rankings"].get("outpatient", [])),
+        "最终输出": fmt_final(r["final_codes"]),
+        "最终码数": len(r["final_codes"]),
+        "最终召回率": round(r["final_recall"], 4),
+        "最终精确率": round(r["final_precision"], 4),
+        "缺失标准答案": "、".join(missing),
+        "多余码": "、".join(r.get("extra_codes", [])),
+        "NER耗时(秒)": r["ner_sec"],
+        "检索耗时(秒)": r["retrieve_sec"],
+        "排序耗时(秒)": r["rank_sec"],
+        "总耗时(秒)": r["elapsed_sec"],
+        "分析结论": analyze(r),
     }
 
 
-def failure_row(idx: int, record: dict[str, Any], exc: Exception) -> dict[str, Any]:
-    trace_id, _day = next_trace_id()
+def failure_row(i: int, record: dict[str, Any], r: dict[str, Any]) -> dict[str, Any]:
     row = dict.fromkeys(COLUMNS, "")
-    row["序号"] = idx
-    row["trace_id"] = trace_id
+    row["序号"] = i
+    row["trace_id"] = r.get("trace_id", "")
     row["病历原文(EHR)"] = str(record.get("text") or "")
-    row["标准答案"] = str(record.get("normalized_result") or "")
-    row["分析结论"] = f"运行失败: {type(exc).__name__}: {exc}"
+    row["标准答案"] = record.get("normalized_result") or ""
+    row["分析结论"] = "运行失败: " + "; ".join(r.get("errors") or ["未知错误"])
     return row
 
 
 # ----------------------------------------------------------- 汇总指标
-def build_summary(rows: list[dict[str, Any]], settings: Any) -> list[tuple[str, Any]]:
-    n = len(rows)
+def build_summary(results: list[dict[str, Any]], settings: Any) -> list[tuple[str, Any]]:
+    n = len(results)
     if not n:
         return [("样本数", 0)]
+    err_recall = sum(1 for r in results if r["final_recall"] < 1.0)
+    err_run = sum(1 for r in results if r["errors"])
 
-    done = [r for r in rows if isinstance(r.get("最终召回率"), (int, float)) and r["分析结论"] != "" and not str(r["分析结论"]).startswith("运行失败")]
-    dn = len(done) or n
-
-    def avg(key: str, base: int = dn) -> float:
-        vals = [r[key] for r in done if isinstance(r.get(key), (int, float))]
+    def avg(k: str) -> float:
+        vals = [r[k] for r in results if isinstance(r.get(k), (int, float))]
         return round(sum(vals) / len(vals), 4) if vals else 0.0
-
-    def full_rate(key: str) -> float:
-        cnt = sum(1 for r in done if isinstance(r.get(key), (int, float)) and r[key] >= 1.0)
-        return round(cnt / len(done), 4) if done else 0.0
-
-    err = [r for r in done if r.get("最终召回率", 0) < 1.0]
-    total_gold = sum(r.get("标准答案数", 0) for r in done)
-    avg_extra = round(sum(len(r["多余码"].split("、")) if r.get("多余码") else 0 for r in done) / dn, 2)
 
     return [
         ("检索模式", getattr(settings, "icd_retrieval_mode_effective", getattr(settings, "icd_retrieval_mode", "unknown"))),
         ("样本数", n),
-        ("成功样本数", dn),
-        ("评估目标数(标准答案总条数)", total_gold),
-        ("实体平均召回", avg("实体召回率")),
-        ("候选平均召回", avg("候选召回率")),
-        ("最终平均召回", avg("最终召回率")),
-        ("最终平均精确率", avg("最终精确率")),
-        ("候选全部找全率", full_rate("候选召回率")),
-        ("最终全部找全率", full_rate("最终召回率")),
-        ("错误样本数(最终召回<1)", len(err)),
-        ("错误样本率", round(len(err) / dn, 4) if dn else 0.0),
-        ("平均最终码数", round(sum(r.get("最终码数", 0) for r in done) / dn, 2)),
-        ("平均多余码数", avg_extra),
-        ("平均耗时(秒/条)", avg("总耗时(秒)")),
-        ("平均NER耗时(秒)", avg("NER耗时(秒)")),
-        ("平均检索耗时(秒)", avg("检索耗时(秒)")),
-        ("平均排序耗时(秒)", avg("排序耗时(秒)")),
+        ("运行失败样本数", err_run),
+        ("错误样本数(最终召回<1)", err_recall),
+        ("错误样本率", round(err_recall / n, 4)),
+        ("实体平均召回", avg("entity_recall")),
+        ("候选平均召回", avg("candidate_recall")),
+        ("最终平均召回", avg("final_recall")),
+        ("最终平均精确率", avg("final_precision")),
+        ("候选全部找全率", round(sum(1 for r in results if r["candidate_success"]) / n, 4)),
+        ("最终全部找全率", round(sum(1 for r in results if r["full_success"]) / n, 4)),
+        ("平均最终码数", round(sum(len(r["final_codes"]) for r in results) / n, 2)),
+        ("平均多余码数", round(sum(len(r.get("extra_codes", [])) for r in results) / n, 2)),
+        ("平均耗时(秒/条)", round(sum(r["elapsed_sec"] for r in results) / n, 2)),
+        ("平均NER耗时(秒)", avg("ner_sec")),
+        ("平均检索耗时(秒)", avg("retrieve_sec")),
+        ("平均排序耗时(秒)", avg("rank_sec")),
     ]
 
 
 # ----------------------------------------------------------- 写 xlsx
 def write_xlsx(path: Path, rows: list[dict[str, Any]], summary: list[tuple[str, Any]]) -> None:
     wb = Workbook()
-
     header_fill = PatternFill("solid", fgColor="4472C4")
     header_font = Font(bold=True, color="FFFFFF", size=10)
     center = Alignment(horizontal="center", vertical="center", wrap_text=True)
@@ -395,10 +385,7 @@ def write_xlsx(path: Path, rows: list[dict[str, Any]], summary: list[tuple[str, 
 
     for ci in range(len(headers)):
         c = ws.cell(1, ci + 1)
-        c.fill = header_fill
-        c.font = header_font
-        c.alignment = center
-        c.border = border
+        c.fill, c.font, c.alignment, c.border = header_fill, header_font, center, border
 
     for ri, r in enumerate(rows, start=2):
         f_recall = r.get("最终召回率")
@@ -419,18 +406,16 @@ def write_xlsx(path: Path, rows: list[dict[str, Any]], summary: list[tuple[str, 
             elif ci in sec_idx and isinstance(v, (int, float)):
                 cell.number_format = "0.000"
             if is_fail and h == "分析结论":
-                cell.fill = err_fill
-                cell.font = err_font
+                cell.fill, cell.font = err_fill, err_font
             elif is_err and h in {"最终召回率", "分析结论", "缺失标准答案"}:
-                cell.fill = err_fill
-                cell.font = err_font
+                cell.fill, cell.font = err_fill, err_font
             elif (not is_err and not is_fail) and h == "最终召回率":
                 cell.fill = ok_fill
 
     for ci, h in enumerate(headers, start=1):
         ws.column_dimensions[get_column_letter(ci)].width = col_width(h)
     ws.row_dimensions[1].height = 30
-    ws.freeze_panes = "C2"  # 冻结 序号 + trace_id 列与表头
+    ws.freeze_panes = "C2"
 
     # ---- 汇总 ----
     ws2 = wb.create_sheet("汇总")
@@ -439,12 +424,9 @@ def write_xlsx(path: Path, rows: list[dict[str, Any]], summary: list[tuple[str, 
         ws2.append([name, val])
     for ci in range(1, 3):
         c = ws2.cell(1, ci)
-        c.fill = header_fill
-        c.font = header_font
-        c.alignment = center
-        c.border = border
+        c.fill, c.font, c.alignment, c.border = header_fill, header_font, center, border
     for ri, (name, val) in enumerate(summary, start=2):
-        is_pct = ("召回" in name or "找全" in name or "精确率" in name or name.endswith("率")) and isinstance(val, (int, float))
+        is_pct = (name.endswith("率") or "召回" in name or "找全" in name or "精确率" in name) and isinstance(val, (int, float))
         is_sec = "耗时" in name and isinstance(val, (int, float))
         for ci in range(1, 3):
             cell = ws2.cell(ri, ci)
@@ -456,8 +438,7 @@ def write_xlsx(path: Path, rows: list[dict[str, Any]], summary: list[tuple[str, 
                 elif is_sec:
                     cell.number_format = "0.000"
         if "错误样本" in name and isinstance(val, (int, float)) and val > 0:
-            ws2.cell(ri, 2).fill = err_fill
-            ws2.cell(ri, 2).font = err_font
+            ws2.cell(ri, 2).fill, ws2.cell(ri, 2).font = err_fill, err_font
         if "全部找全" in name and isinstance(val, (int, float)):
             ws2.cell(ri, 2).fill = ok_fill
     ws2.column_dimensions["A"].width = 32
@@ -465,36 +446,51 @@ def write_xlsx(path: Path, rows: list[dict[str, Any]], summary: list[tuple[str, 
     ws2.freeze_panes = "A2"
     ws2.row_dimensions[1].height = 26
 
+    path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(path)
 
 
 # ----------------------------------------------------------- main
 async def main_async(args: argparse.Namespace) -> int:
-    settings = get_settings()  # 触发 backend/.env 加载
-    name_to_codes = build_name_to_codes()
-    records = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    settings = get_settings()
+    rows_data = json.loads(Path(args.input).read_text(encoding="utf-8"))
     if args.limit:
-        records = records[: args.limit]
+        rows_data = rows_data[: args.limit]
 
-    rows: list[dict[str, Any]] = []
-    total = len(records)
-    for idx, rec in enumerate(records, start=1):
-        try:
-            state, timings = await run_one(str(rec.get("text") or ""))
-            row = build_row(idx, rec, state, timings, name_to_codes)
-        except Exception as exc:  # noqa: BLE001
-            row = failure_row(idx, rec, exc)
-        rows.append(row)
-        print(f"[{idx}/{total}] trace_id={row.get('trace_id')} 召回={row.get('最终召回率')} 结论={row.get('分析结论')}", flush=True)
+    out_xlsx = Path(args.output)
+    out_jsonl = out_xlsx.with_name(out_xlsx.stem + "_details.jsonl")
+    out_xlsx.parent.mkdir(parents=True, exist_ok=True)
 
-    summary = build_summary(rows, settings)
-    out = Path(args.output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    write_xlsx(out, rows, summary)
+    results: list[dict[str, Any]] = []
+    total = len(rows_data)
+    with out_jsonl.open("w", encoding="utf-8") as jf:
+        for i, row in enumerate(rows_data, 1):
+            try:
+                r = await run_one(i, row, timeout=args.timeout)
+            except Exception as e:  # noqa: BLE001
+                r = {"index": i, "gold": split_terms(row.get("normalized_result")), "trace_id": "",
+                     "entities": [], "cards": {}, "candidates": [], "rankings": {}, "final_codes": [],
+                     "errors": [f"{type(e).__name__}: {e}"], "elapsed_sec": 0.0,
+                     "entity_recall": 0, "candidate_recall": 0, "final_recall": 0, "final_precision": 0,
+                     "full_success": False, "candidate_success": False, "extra_codes": [],
+                     "ner_sec": 0, "retrieve_sec": 0, "rank_sec": 0, "final_hit": [], "candidate_hit": [], "entity_hit": []}
+            results.append(r)
+            jf.write(json.dumps(r, ensure_ascii=False) + "\n")
+            jf.flush()
+            print(f"[{i}/{total}] trace_id={r.get('trace_id')} eR={r['entity_recall']:.3f} "
+                  f"cR={r['candidate_recall']:.3f} fR={r['final_recall']:.3f} full={r['full_success']} "
+                  f"err={len(r['errors'])} t={r['elapsed_sec']}s", flush=True)
 
-    err_cnt = sum(1 for r in rows if isinstance(r.get("最终召回率"), (int, float)) and r.get("最终召回率", 1) < 1.0)
-    print(f"\n完成：{out}")
-    print(f"明细 {len(rows)} 行（表头1行+数据{len(rows)}行）；最终召回<1 的错误样本 {err_cnt} 条")
+    summary = build_summary(results, settings)
+    rows = [build_row(r["index"], rec, r) if not r["errors"] else failure_row(r["index"], rec, r)
+            for r, rec in zip(results, rows_data)]
+    write_xlsx(out_xlsx, rows, summary)
+
+    print("\n==== 汇总 ====")
+    for name, val in summary:
+        print(f"{name}: {val}")
+    print(f"\n明细 {len(rows)} 行 -> {out_xlsx}")
+    print(f"原始明细 -> {out_jsonl}")
     return 0
 
 
@@ -503,12 +499,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--input", default=str(DEFAULT_INPUT))
     p.add_argument("--output", default=str(DEFAULT_OUTPUT))
     p.add_argument("--limit", type=int, default=0, help="只跑前 N 条（试运行）")
+    p.add_argument("--timeout", type=int, default=900, help="单条超时秒数")
     return p
 
 
 def main() -> int:
-    args = build_parser().parse_args()
-    return asyncio.run(main_async(args))
+    return asyncio.run(main_async(build_parser().parse_args()))
 
 
 if __name__ == "__main__":
