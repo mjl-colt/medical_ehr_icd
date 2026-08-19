@@ -11,7 +11,7 @@ import httpx
 
 from app.core.config import get_settings
 
-_NER_RR_DIR = Path(__file__).resolve().parents[3] / "ner_rr"
+_NER_RR_DIR = Path(__file__).resolve().parents[4] / "ner_rr"
 
 ENTITY_TYPE_LABELS: dict[str, str] = {
     "dis": "disease",

@@ -35,7 +35,7 @@ async def main():
             print(f"  [card] {json.loads(ev['data'])['entity']}", flush=True)
         elif et == "candidate":
             d = json.loads(ev["data"])
-            print(f"  [candidate] {d.get('code')} {d.get('name')}", flush=True)
+            print(f"  [candidate] {d.get('code')} {d.get('name')} src={d.get('retrieval_source','-')}", flush=True)
         elif et == "rank":
             d = json.loads(ev["data"])
             print(f"  [rank] {d['stage']} -> {len(d['items'])} 条", flush=True)

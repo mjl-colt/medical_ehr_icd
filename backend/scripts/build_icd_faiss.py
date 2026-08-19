@@ -19,7 +19,7 @@ def main() -> None:
     import numpy as np  # noqa: PLC0415
     from sentence_transformers import SentenceTransformer  # noqa: PLC0415
 
-    from app.services.icd_rag_prepare import rag_data_dir  # noqa: E402
+    from app.services.icd.icd_rag_prepare import rag_data_dir  # noqa: E402
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="Alibaba-NLP/gte-multilingual-base", help="HuggingFace 句向量模型")

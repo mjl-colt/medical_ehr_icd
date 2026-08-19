@@ -1,5 +1,5 @@
 {
-  "enable_llm_standardization": false,
+  "enable_llm_standardization": true,
   "output_types": [
     "dis",
     "sym"
